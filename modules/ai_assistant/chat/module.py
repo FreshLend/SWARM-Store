@@ -2,6 +2,7 @@ import threading
 import json
 import re
 import html
+from collections import deque
 from pathlib import Path
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QScrollArea, QListWidget, QListWidgetItem,
@@ -14,6 +15,85 @@ from core.base_module import BaseModule
 from core.module_api import get_bus
 from core.i18n import tr
 from core.utils import color
+
+_ANSI_RE = re.compile(
+    r"\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1B\\)|[@-Z\\-_])"
+)
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_FETCH_RE = re.compile(r"\b(?:fastfetch|neofetch|pfetch|screenfetch)\b", re.I)
+_HOST_RE = re.compile(r"^[\w.\-]+@[\w.\-]+$", re.M)
+_BULLETS_RE = re.compile(r"^●(?:\s*●)+$", re.M)
+_DATA_LINE_RE = re.compile(
+    r"^(?:[\w.\-]+@[\w.\-]+|OS|Host|Kernel|Uptime|Packages|Shell|Resolution|DE|WM|"
+    r"Theme|Icons|Cursor|Font|Terminal|Terminal Font|CPU|GPU|Memory|Swap|Disk|"
+    r"Local IP|Locale|Battery|Power|Processes|Users|Bios|Board|Chassis|Boot|Init)\b",
+    re.I | re.M,
+)
+
+
+def _strip_ansi(text):
+    if not text:
+        return text
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _ANSI_RE.sub("", text)
+    return _CTRL_RE.sub("", text)
+
+
+def _is_logo_line(line):
+    chars = [c for c in line if not c.isspace()]
+    if len(chars) < 3:
+        return False
+    special = 0
+    for c in chars:
+        code = ord(c)
+        if (
+            0x2800 <= code <= 0x28FF
+            or 0x2580 <= code <= 0x259F
+            or 0x2500 <= code <= 0x257F
+        ):
+            special += 1
+    return special / len(chars) >= 0.45
+
+
+def _is_banner_line(line):
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if _DATA_LINE_RE.match(stripped):
+        return True
+    if _BULLETS_RE.fullmatch(stripped):
+        return True
+    return _is_logo_line(stripped)
+
+
+def _has_shell_banner(text):
+    if not text:
+        return False
+    text = _strip_ansi(text)
+    if _HOST_RE.search(text) and _DATA_LINE_RE.search(text):
+        return True
+    return bool(_BULLETS_RE.search(text) and len(_DATA_LINE_RE.findall(text)) >= 3)
+
+
+def _clean_shell_output(text, command=""):
+    if not text:
+        return text
+    text = _strip_ansi(text)
+    if _FETCH_RE.search(command or ""):
+        return text.strip()
+    if _has_shell_banner(text):
+        lines = text.split("\n")
+        limit = min(len(lines), 40)
+        indices = [i for i in range(limit) if _is_banner_line(lines[i])]
+        if indices:
+            end = max(indices)
+            lines = lines[end + 1:]
+            while lines and not lines[0].strip():
+                lines.pop(0)
+            text = "\n".join(lines)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
 
 def T(key, **kwargs):
     return tr(key, module="chat", **kwargs)
@@ -127,6 +207,7 @@ class MessageBubble(QWidget):
 class ChatSignals(QObject):
     token_received = Signal(str, str) 
     finished = Signal(str, str)
+    inject_received = Signal(str, str)
 
 class ChatModule(BaseModule):
     def __init__(self):
@@ -145,10 +226,12 @@ class ChatModule(BaseModule):
         
         self.active_generations = set()
         self.stop_events = {}
+        self.pending = {}
         
         self.signals = ChatSignals()
         self.signals.token_received.connect(self._append_token)
         self.signals.finished.connect(self._on_ai_finished)
+        self.signals.inject_received.connect(self._handle_injection)
 
     def on_load(self, api):
         self._load_sessions()
@@ -159,23 +242,46 @@ class ChatModule(BaseModule):
         )
 
     def _on_bus_event(self, name, payload):
-        if name == "chat.inject_message":
-            text = payload.get("text", "").strip()
-            target_session = payload.get("session_name", self.current_session)
-            
-            if text:
-                if target_session not in self.sessions:
-                    self.sessions[target_session] = []
-                
-                if self.widget:
-                    if self.current_session != target_session:
-                        self.current_session = target_session
-                        self._refresh_sessions_list()
-                        self._render_current_session()
-                    self.input_field.setPlainText(text)
-                    self._send_message()
-                else:
-                    self._process_user_message(text, target_session, update_ui=False)
+        if name != "chat.inject_message":
+            return
+        text = payload.get("text", "").strip()
+        target_session = payload.get("session_name", self.current_session)
+        if text:
+            self.signals.inject_received.emit(text, target_session)
+
+    @staticmethod
+    def _is_tool_output(text):
+        head = text.lstrip()[:80]
+        return (
+            head.startswith("`[System Output")
+            or "System Block" in head
+            or head.startswith("`[Tool Limit]")
+        )
+
+    def _handle_injection(self, text, target_session):
+        if target_session not in self.sessions:
+            self.sessions[target_session] = []
+
+        is_tool_output = self._is_tool_output(text)
+
+        if not is_tool_output:
+            try:
+                get_bus().emit_event("chat.user_message", session_name=target_session)
+            except Exception:
+                pass
+
+            if (
+                self.widget
+                and target_session != self.current_session
+                and self.current_session not in self.active_generations
+                and target_session not in self.active_generations
+            ):
+                self.current_session = target_session
+                self._refresh_sessions_list()
+                self._render_current_session()
+
+        show = bool(self.widget and self.current_session == target_session)
+        self._process_user_message(text, target_session, update_ui=show)
 
     def create_widget(self) -> QWidget:
         self.widget = QWidget()
@@ -277,6 +383,9 @@ class ChatModule(BaseModule):
         if self.current_session not in self.sessions:
             self.current_session = list(self.sessions.keys())[0]
 
+        if self._clean_history():
+            self._save_sessions()
+
         if hasattr(self, "sessions_list") and self.sessions_list:
             self._refresh_sessions_list()
             self._render_current_session()
@@ -298,6 +407,26 @@ class ChatModule(BaseModule):
         SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(SESSIONS_FILE, "w", encoding="utf-8") as f:
             json.dump(self.sessions, f, ensure_ascii=False, indent=2)
+
+    def _clean_history(self):
+        changed = False
+        pattern = re.compile(r"^`\[System Output for '(.*?)'\]`:\n(.*)$", re.S)
+        for history in self.sessions.values():
+            for msg in history:
+                if msg.get("role") != "user":
+                    continue
+                content = msg.get("content", "")
+                match = pattern.match(content)
+                if not match:
+                    continue
+                command, body = match.group(1), match.group(2)
+                if not _has_shell_banner(body) and "\x1b" not in body:
+                    continue
+                cleaned = _clean_shell_output(body, command)
+                if cleaned != body:
+                    msg["content"] = f"`[System Output for '{command}']`:\n{cleaned}"
+                    changed = True
+        return changed
 
     def _new_session(self):
         name, ok = QInputDialog.getText(self.widget, T("new_session"), T("session_name_prompt"))
@@ -326,6 +455,7 @@ class ChatModule(BaseModule):
                     self.stop_events[session_to_delete].set()
                 self.active_generations.discard(session_to_delete)
 
+            self.pending.pop(session_to_delete, None)
             del self.sessions[session_to_delete]
             
             if not self.sessions:
@@ -409,21 +539,18 @@ class ChatModule(BaseModule):
         if self.current_ai_bubble:
             self.current_ai_bubble.setText(self.current_ai_text, is_markdown=False)
         
-        sb = self.scroll_area.verticalScrollBar()
-        if sb.value() >= sb.maximum() - 100:
-            sb.setValue(sb.maximum())
+        if self.scroll_area:
+            sb = self.scroll_area.verticalScrollBar()
+            if sb.value() >= sb.maximum() - 100:
+                sb.setValue(sb.maximum())
 
     def _on_ai_finished(self, full_text, session_name):
-        self.active_generations.discard(session_name)
-        if session_name in self.stop_events:
-            del self.stop_events[session_name]
-
-        if self.current_session == session_name:
-            self._update_ui_state()
-            if self.widget:
-                self.input_field.setFocus()
-
         if session_name not in self.sessions:
+            self.active_generations.discard(session_name)
+            self.stop_events.pop(session_name, None)
+            self.pending.pop(session_name, None)
+            if self.current_session == session_name:
+                self._update_ui_state()
             return
 
         clean_text = full_text.strip()
@@ -431,24 +558,64 @@ class ChatModule(BaseModule):
             self.sessions[session_name].append({"role": "assistant", "content": clean_text})
             self._save_sessions()
         
-        if self.current_ai_bubble and self.current_session == session_name:
-            self.current_ai_bubble.setText(clean_text, is_markdown=True)
+        if self.current_session == session_name:
+            self.is_thinking = False
+            self.current_ai_text = ""
+            if self.current_ai_bubble and self.widget:
+                self.current_ai_bubble.setText(clean_text, is_markdown=True)
+                if self.widget:
+                    self._scroll_to_bottom()
             self.current_ai_bubble = None
+
+        queue = self.pending.get(session_name)
+        if queue:
+            text, update_ui = queue.popleft()
+            if not queue:
+                self.pending.pop(session_name, None)
+            show = bool(update_ui and self.widget and self.current_session == session_name)
+            self._start_user_message(text, session_name, show)
+            return
+
+        self.active_generations.discard(session_name)
+        self.stop_events.pop(session_name, None)
+
+        if self.current_session == session_name:
+            self._update_ui_state()
             if self.widget:
-                self._scroll_to_bottom()
+                self.input_field.setFocus()
 
     def _send_message(self):
+        if self.current_session in self.active_generations:
+            return
         text = self.input_field.toPlainText().strip()
         if not text:
             return
         self.input_field.clear()
+        try:
+            get_bus().emit_event("chat.user_message", session_name=self.current_session)
+        except Exception:
+            pass
         self._process_user_message(text, self.current_session, update_ui=True)
 
     def _process_user_message(self, text, session_name=None, update_ui=True):
         if session_name is None:
             session_name = self.current_session
+        if session_name not in self.sessions:
+            self.sessions[session_name] = []
 
-        if update_ui and self.widget:
+        if session_name in self.active_generations:
+            self.pending.setdefault(session_name, deque()).append((text, update_ui))
+            return
+
+        self._start_user_message(text, session_name, update_ui)
+
+    def _start_user_message(self, text, session_name, update_ui=True):
+        if session_name not in self.sessions:
+            self.sessions[session_name] = []
+
+        show = bool(update_ui and self.widget and self.current_session == session_name)
+
+        if show:
             user_bubble = MessageBubble(text, is_user=True)
             self.chat_layout.addWidget(user_bubble)
             
@@ -462,8 +629,9 @@ class ChatModule(BaseModule):
             self.is_thinking = True
             self.chat_layout.addWidget(self.current_ai_bubble)
             self._scroll_to_bottom()
-        else:
+        elif self.current_session == session_name:
             self.current_ai_bubble = None
+            self.current_ai_text = ""
             self.is_thinking = False
 
         self.sessions[session_name].append({"role": "user", "content": text})
@@ -472,8 +640,7 @@ class ChatModule(BaseModule):
         try:
             bus = get_bus()
             if not bus.has_service("ai.generate"):
-                if update_ui:
-                    self._on_ai_finished(f"[Error: {T('no_ai')}]", session_name)
+                self._on_ai_finished(f"[Error: {T('no_ai')}]", session_name)
                 return
 
             messages = list(self.sessions[session_name])
@@ -489,8 +656,7 @@ class ChatModule(BaseModule):
             ).start()
 
         except Exception as e:
-            if update_ui:
-                self._on_ai_finished(f"[Error: {e}]", session_name)
+            self._on_ai_finished(f"[Error: {e}]", session_name)
 
     def _run_generation(self, messages, session_name, stop_event):
         def callback(token):
