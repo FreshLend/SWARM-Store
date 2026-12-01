@@ -3,6 +3,7 @@ import os
 import platform
 import subprocess
 import threading
+import signal
 import html
 import re
 from pathlib import Path
@@ -30,14 +31,12 @@ _DATA_LINE_RE = re.compile(
     re.I | re.M,
 )
 
-
 def _strip_ansi(text):
     if not text:
         return text
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = _ANSI_RE.sub("", text)
     return _CTRL_RE.sub("", text)
-
 
 def _is_logo_line(line):
     chars = [c for c in line if not c.isspace()]
@@ -54,7 +53,6 @@ def _is_logo_line(line):
             special += 1
     return special / len(chars) >= 0.45
 
-
 def _is_banner_line(line):
     stripped = line.strip()
     if not stripped:
@@ -65,7 +63,6 @@ def _is_banner_line(line):
         return True
     return _is_logo_line(stripped)
 
-
 def _has_shell_banner(text):
     if not text:
         return False
@@ -73,7 +70,6 @@ def _has_shell_banner(text):
     if _HOST_RE.search(text) and _DATA_LINE_RE.search(text):
         return True
     return bool(_BULLETS_RE.search(text) and len(_DATA_LINE_RE.findall(text)) >= 3)
-
 
 def _clean_shell_output(text, command=""):
     if not text:
@@ -94,7 +90,6 @@ def _clean_shell_output(text, command=""):
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
-
 def T(key, **kwargs):
     return tr(key, module="pc_control", **kwargs)
 
@@ -102,43 +97,129 @@ CONFIG_FILE = Path("config") / "pc_commands.json"
 SECURITY_FILE = Path("config") / "pc_security.json"
 
 DEFAULT_BLACKLIST = [
-    r"rm\s+-rf\s+[/~*]",           
-    r"rm\s+-rf\s+--no-preserve-root", 
-    r"mkfs",                       
-    r"dd\s+if=",                   
-    r"shutdown",                   
-    r"reboot",                     
-    r"poweroff",                   
-    r"halt",                       
-    r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:", 
-    r"chmod\s+-R\s+777\s+/",       
-    r"mv\s+/\*\s+/dev/null",       
-    r"format\s+[a-zA-Z]:",         
-    r"diskpart",                   
-    r"del\s+/f\s+/s\s+/q\s+[a-zA-Z]:\\", 
-    r"rd\s+/s\s+/q\s+[a-zA-Z]:\\", 
-    r"bcdedit",                    
-    r"vssadmin\s+delete\s+shadows",
-    r"cipher\s+/w",                
-    r"takeown\s+/f",               
-    r"icacls\s+[a-zA-Z]:\\",       
-    r"reg\s+delete\s+HKLM",        
-    r"reg\s+delete\s+HKCU",        
+    r"\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:/|~|\*|/\*|--no-preserve-root)",
+    r"\brm\s+(?:-[a-z]+\s+)+(?:/|~|\*|/\*)",
+    r"\brm\s+-rf\s+--no-preserve-root",
+    r"\bmkfs(?:\.\w+)?\b",
+    r"\bmke2fs\b",
+    r"\bwipefs\b",
+    r"\b(?:fdisk|sfdisk|parted|sgdisk)\b.*(?:rm|delete|mklabel|mkpart)",
+    r"\bdd\s+if=",
+    r">\s*/dev/(?:sd|nvme|hd)",
+    r"\bshutdown\b",
+    r"\breboot\b",
+    r"\bpoweroff\b",
+    r"\bhalt\b",
+    r"\binit\s+[06]\b",
+    r"\bsystemctl\s+(?:poweroff|reboot|halt|suspend|hibernate|kexec)\b",
+    r"\bkill(?:all)?\s+-9\s+1\b",
+    r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",
+    r"\bchmod\s+-R\s+777\s+/",
+    r"\bchmod\s+000\s+/",
+    r"\bchown\s+-R\s+\S+\s+/\s*$",
+    r"\bmv\s+/\*\s+/dev/null",
+    r"\bfind\s+/\s+.*-delete",
+    r"\bformat\s+[a-zA-Z]:",
+    r"\bdiskpart\b",
+    r"\bdel\s+/[fsq]\b.*\s[a-zA-Z]:\\",
+    r"\b(?:rd|rmdir)\s+/s\s+/q\s+[a-zA-Z]:\\",
+    r"\bformat-volume\b",
+    r"\bclear-disk\b",
+    r"\binitialize-disk\b",
+    r"\bremove-partition\b",
+    r"\bbcdedit\b",
+    r"\bvssadmin\s+delete\s+shadows",
+    r"\bwbadmin\s+delete\b",
+    r"\bcipher\s+/w",
+    r"\btakeown\s+/f",
+    r"\bicacls\s+[a-zA-Z]:\\",
+    r"\bcacls\s+[a-zA-Z]:\\",
+    r"\breg\s+delete\s+(?:HKLM|HKCU)",
+    r"\breg\s+add\s+(?:HKLM|HKCU)",
+    r"\bnet\s+user\b.*\s+/delete\b",
+    r"\bnet\s+localgroup\s+administrators\b.*\s+/add\b",
+    r"\bsc\s+delete\b",
+    r"\bschtasks\s+/delete\b",
+    r"\bset-mppreference\b.*-disable",
+    r"\bset-executionpolicy\b.*(?:unrestricted|bypass)",
+    r"\bremove-item\b.*(?:-recurse|-force).*\s[a-zA-Z]:\\",
+    r"\b(?:stop|disable)-computer\b",
+    r"\brestart-computer\b",
+    r"\bdiskutil\s+(?:erase|secureerase|apfs\s+delete|reformat)",
+    r"\bcsrutil\s+disable\b",
+    r"\bspctl\s+--master-disable",
+    r"\bnvram\s+-c\b",
+    r"\bkillall\s+-9\s+(?:windowserver|kernel_task|launchd)\b",
+    r"\bcurl\b.*\|\s*(?:ba|z|k)?sh\b",
+    r"\bwget\b.*\|\s*(?:ba|z|k)?sh\b",
+    r"\b(?:powershell|pwsh)\b.*(?:-enc|-encodedcommand)",
+    r"\b(?:powershell|pwsh)\b.*downloadstring",
+    r"\b(?:invoke-expression|iex)\b",
+    r"\bwmic\s+(?:diskdrive|logicaldisk)\b.*(?:format|delete)",
+    r"\bdate\s+-s\b",
+    r"\bhwclock\s+--set\b",
+    r"\btimedatectl\s+set-time\b",
+    r"\bipconfig\s+/release\b",
 ]
 
 DEFAULT_WHITELIST = [
-    r"^echo",
-    r"^dir",
-    r"^start",
-    r"^powershell",
-    r"^systeminfo",
-    r"^ipconfig",
-    r"^ping",
-    r"^tasklist",
-    r"^taskkill",
-    r"^ls",
-    r"^pwd",
-    r"^cat"
+    r"^echo\b",
+    r"^dir\b",
+    r"^ls\b",
+    r"^pwd$",
+    r"^cat\b",
+    r"^type\b",
+    r"^more\b",
+    r"^findstr\b",
+    r"^where\b",
+    r"^whoami\b",
+    r"^hostname$",
+    r"^uname\b",
+    r"^date(?:\s|$)",
+    r"^uptime\b",
+    r"^ver$",
+    r"^vol\b",
+    r"^systeminfo\b",
+    r"^ipconfig\b",
+    r"^ifconfig(?:\s+-a)?$",
+    r"^ping\b",
+    r"^tracert\b",
+    r"^traceroute\b",
+    r"^nslookup\b",
+    r"^dig\b",
+    r"^getmac\b",
+    r"^arp\b",
+    r"^route\s+print\b",
+    r"^netstat\b",
+    r"^ss\b",
+    r"^tasklist\b",
+    r"^ps\b",
+    r"^pgrep\b",
+    r"^top\s+-l\s+1\b",
+    r"^df\b",
+    r"^du\b",
+    r"^free\b",
+    r"^lsblk\b",
+    r"^lscpu\b",
+    r"^lsmem\b",
+    r"^lspci\b",
+    r"^lsusb\b",
+    r"^sw_vers\b",
+    r"^system_profiler\b",
+    r"^diskutil\s+list\b",
+    r"^launchctl\s+list\b",
+    r"^journalctl\b",
+    r"^dmesg\b",
+    r"^systemctl\s+status\b",
+    r"^git\s+(?:status|log|diff|show|branch)\b",
+    r"^pip\s+list\b",
+    r"^npm\s+list\b",
+    r"^node\s+--version\b",
+    r"^python(?:3)?\s+--version\b",
+    r"^powershell(?:\.exe)?(?:\s+-[\w-]+)*\s+.*\b(?:get|test|measure|select|format|resolve|convertto|where|sort|group|compare)-[a-z]+\b",
+    r"^start\s+(?:notepad|calc|mspaint|explorer|control|charmap)(?:\.exe)?(?:\s|$)",
+    r"^(?:notepad|calc|mspaint|explorer|control|charmap)(?:\.exe)?$",
+    r"^open\s+(?:-a\s+)?(?:/Applications/|~/)[^\s]+$",
 ]
 
 class PCControlModule(BaseModule):
@@ -160,12 +241,17 @@ class PCControlModule(BaseModule):
         self._tool_rounds = {}
         self._limit_notified = {}
         self._batch_ids = {}
+        self._stop_events = {}
 
     def on_load(self, api):
         self._load_commands()
         self._load_security()
         api.event.connect(self._on_bus_event)
         self._update_system_prompt()
+        try:
+            get_bus().call("chat.register_tool_pattern", r"<\|EXEC:\s*.*?\|>")
+        except Exception:
+            pass
 
     def _get_os_info(self):
         system = platform.system()
@@ -204,8 +290,19 @@ class PCControlModule(BaseModule):
     def _on_bus_event(self, name, payload):
         if name == "chat.user_message":
             session_name = payload.get("session_name", "Default")
+            old_event = self._stop_events.get(session_name)
+            if old_event is not None:
+                old_event.set()
+            self._stop_events[session_name] = threading.Event()
             self._tool_rounds[session_name] = 0
             self._limit_notified[session_name] = False
+            return
+
+        if name == "chat.stop_generation":
+            session_name = payload.get("session_name", "Default")
+            stop_event = self._stop_events.get(session_name)
+            if stop_event is not None:
+                stop_event.set()
             return
 
         if name == "ai.generation_done":
@@ -215,17 +312,25 @@ class PCControlModule(BaseModule):
 
     def _is_blocked(self, cmd):
         cmd_lower = cmd.lower()
-        
+
+        if self.security_mode == "off":
+            return False, "Security checks disabled"
+
         if self.security_mode == "whitelist":
+            if re.search(r"[;&|`$<>()!{}\n\r]", cmd_lower):
+                return True, "Command chaining is not allowed in whitelist mode"
+            for pattern in self.blacklist:
+                if pattern.strip() and re.search(pattern, cmd_lower, re.IGNORECASE):
+                    return True, "Matched blacklist"
             for pattern in self.whitelist:
                 if pattern.strip() and re.search(pattern, cmd_lower, re.IGNORECASE):
                     return False, "Allowed by whitelist"
             return True, "Not in whitelist"
-        else:
-            for pattern in self.blacklist:
-                if pattern.strip() and re.search(pattern, cmd_lower, re.IGNORECASE):
-                    return True, "Matched blacklist"
-            return False, "Allowed"
+
+        for pattern in self.blacklist:
+            if pattern.strip() and re.search(pattern, cmd_lower, re.IGNORECASE):
+                return True, "Matched blacklist"
+        return False, "Allowed"
 
     @staticmethod
     def _normalize_command(raw):
@@ -292,7 +397,46 @@ class PCControlModule(BaseModule):
                 continue
         return data.decode("utf-8", errors="replace")
 
-    def _run_command(self, command):
+    @staticmethod
+    def _exec_capture(command, env, stop_event=None):
+        kwargs = {}
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
+        process = subprocess.Popen(
+            command,
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            **kwargs
+        )
+        while True:
+            try:
+                out, err = process.communicate(timeout=0.2)
+                return out, err, False
+            except subprocess.TimeoutExpired:
+                if stop_event is not None and stop_event.is_set():
+                    if os.name == "nt":
+                        try:
+                            subprocess.run(
+                                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                                capture_output=True
+                            )
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                        except Exception:
+                            pass
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+                    out, err = process.communicate()
+                    return out, err, True
+
+    def _run_command(self, command, stop_event=None):
         os_name, _ = self._get_os_info()
         prepared = self._prepare_command(command)
         env = os.environ.copy()
@@ -314,14 +458,18 @@ class PCControlModule(BaseModule):
                         if not cmd_lower.startswith("chcp"):
                             prepared = f"chcp 65001 > nul && {prepared}"
 
-                    process = subprocess.run(prepared, shell=True, capture_output=True, env=env)
-                    out_str = _clean_shell_output(self._smart_decode(process.stdout), command)
-                    err_str = _clean_shell_output(self._smart_decode(process.stderr), command)
+                    out, err, cancelled = self._exec_capture(prepared, env, stop_event)
+                    if cancelled:
+                        return "Execution cancelled."
+                    out_str = _clean_shell_output(self._smart_decode(out), command)
+                    err_str = _clean_shell_output(self._smart_decode(err), command)
                     output = out_str or err_str
                 else:
-                    process = subprocess.run(prepared, shell=True, capture_output=True, env=env)
-                    out_str = _clean_shell_output(process.stdout.decode("utf-8", errors="replace"), command)
-                    err_str = _clean_shell_output(process.stderr.decode("utf-8", errors="replace"), command)
+                    out, err, cancelled = self._exec_capture(prepared, env, stop_event)
+                    if cancelled:
+                        return "Execution cancelled."
+                    out_str = _clean_shell_output(out.decode("utf-8", errors="replace"), command)
+                    err_str = _clean_shell_output(err.decode("utf-8", errors="replace"), command)
                     output = out_str or err_str
 
             if not output.strip():
@@ -336,7 +484,7 @@ class PCControlModule(BaseModule):
         return output
 
     def _process_commands(self, text, session_name):
-        pattern = r"\[\[EXEC:\s*(.*?)\s*\]\]"
+        pattern = r"<\|EXEC:\s*(.*?)\s*\|>"
         matches = re.findall(pattern, text)
 
         if not matches:
@@ -355,6 +503,13 @@ class PCControlModule(BaseModule):
         if not commands:
             return
 
+        stop_event = self._stop_events.get(session_name)
+        if stop_event is None:
+            stop_event = threading.Event()
+            self._stop_events[session_name] = stop_event
+        if stop_event.is_set():
+            return
+
         rounds = self._tool_rounds.get(session_name, 0) + 1
         self._tool_rounds[session_name] = rounds
 
@@ -368,7 +523,8 @@ class PCControlModule(BaseModule):
                         f"Tool call limit reached ({self.MAX_TOOL_ROUNDS} rounds). "
                         "Do not call tools again. Reply to the user using the results already received."
                     ),
-                    session_name=session_name
+                    session_name=session_name,
+                    is_tool=True
                 )
             return
 
@@ -378,6 +534,8 @@ class PCControlModule(BaseModule):
         lock = threading.Lock()
         state = {"remaining": len(commands)}
 
+        get_bus().emit_event("chat.tool_started", session_name=session_name)
+
         def finish(index, command, output):
             results[index] = f"`[System Output for '{command}']`:\n{output}"
             with lock:
@@ -385,16 +543,23 @@ class PCControlModule(BaseModule):
                 done = state["remaining"] == 0
             if not done:
                 return
-            if self._batch_ids.get(session_name) != batch_id:
-                return
-            combined = "\n\n".join(item for item in results if item)
-            get_bus().emit_event(
-                "chat.inject_message",
-                text=combined,
-                session_name=session_name
-            )
+            try:
+                if not stop_event.is_set() and self._batch_ids.get(session_name) == batch_id:
+                    combined = "\n\n".join(item for item in results if item)
+                    get_bus().emit_event(
+                        "chat.inject_message",
+                        text=combined,
+                        session_name=session_name,
+                        is_tool=True
+                    )
+            finally:
+                get_bus().emit_event("chat.tool_finished", session_name=session_name)
 
         for index, cmd in enumerate(commands):
+            if stop_event.is_set():
+                finish(index, cmd, "Execution cancelled.")
+                continue
+
             is_blocked, reason = self._is_blocked(cmd)
 
             if is_blocked:
@@ -402,7 +567,7 @@ class PCControlModule(BaseModule):
                 continue
 
             def run_cmd(command, idx):
-                finish(idx, command, self._run_command(command))
+                finish(idx, command, self._run_command(command, stop_event))
 
             threading.Thread(target=run_cmd, args=(cmd, index), daemon=True).start()
 
@@ -429,16 +594,22 @@ class PCControlModule(BaseModule):
                 with open(SECURITY_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     self.security_mode = data.get("mode", "blacklist")
-                    self.blacklist = data.get("blacklist", DEFAULT_BLACKLIST)
-                    self.whitelist = data.get("whitelist", DEFAULT_WHITELIST)
+                    if self.security_mode not in ("off", "blacklist", "whitelist"):
+                        self.security_mode = "blacklist"
+                    saved_blacklist = data.get("blacklist", DEFAULT_BLACKLIST)
+                    saved_whitelist = data.get("whitelist", DEFAULT_WHITELIST)
+                    self.blacklist = list(dict.fromkeys(list(DEFAULT_BLACKLIST) + list(saved_blacklist)))
+                    self.whitelist = list(dict.fromkeys(list(DEFAULT_WHITELIST) + list(saved_whitelist)))
+                    if self.blacklist != saved_blacklist or self.whitelist != saved_whitelist:
+                        self._save_security()
             except Exception:
                 self.security_mode = "blacklist"
-                self.blacklist = DEFAULT_BLACKLIST
-                self.whitelist = DEFAULT_WHITELIST
+                self.blacklist = list(DEFAULT_BLACKLIST)
+                self.whitelist = list(DEFAULT_WHITELIST)
         else:
             self.security_mode = "blacklist"
-            self.blacklist = DEFAULT_BLACKLIST
-            self.whitelist = DEFAULT_WHITELIST
+            self.blacklist = list(DEFAULT_BLACKLIST)
+            self.whitelist = list(DEFAULT_WHITELIST)
             self._save_security()
 
     def _save_security(self):
@@ -465,9 +636,11 @@ class PCControlModule(BaseModule):
         form_main.addRow(self.allow_exec_chk)
 
         self.mode_box = QComboBox()
+        self.mode_box.addItem(T("mode_off"), "off")
         self.mode_box.addItem(T("mode_blacklist"), "blacklist")
         self.mode_box.addItem(T("mode_whitelist"), "whitelist")
-        self.mode_box.setCurrentIndex(0 if self.security_mode == "blacklist" else 1)
+        mode_index = {"off": 0, "blacklist": 1, "whitelist": 2}.get(self.security_mode, 1)
+        self.mode_box.setCurrentIndex(mode_index)
         self.mode_box.currentIndexChanged.connect(self._on_mode_changed)
         form_main.addRow(T("security_mode"), self.mode_box)
 
@@ -526,8 +699,9 @@ class PCControlModule(BaseModule):
         if not self.widget:
             return
         self.allow_exec_chk.setText(T("allow_exec"))
-        self.mode_box.setItemText(0, T("mode_blacklist"))
-        self.mode_box.setItemText(1, T("mode_whitelist"))
+        self.mode_box.setItemText(0, T("mode_off"))
+        self.mode_box.setItemText(1, T("mode_blacklist"))
+        self.mode_box.setItemText(2, T("mode_whitelist"))
         self.cmd_table.setHorizontalHeaderLabels([T("col_name"), T("col_desc"), T("col_cmd")])
         
         if self.allow_exec_chk.isChecked():
@@ -588,7 +762,10 @@ class PCControlModule(BaseModule):
         QMessageBox.information(self.widget, T("settings"), T("saved"))
 
     def on_shutdown(self):
+        for stop_event in self._stop_events.values():
+            stop_event.set()
         try:
             get_bus().call("ai.remove_system_prompt", "pc_control")
+            get_bus().call("chat.unregister_tool_pattern", r"<\|EXEC:\s*.*?\|>")
         except Exception:
             pass

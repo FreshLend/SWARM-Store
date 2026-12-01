@@ -1,6 +1,6 @@
 {
   "name": "Chat",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "author": "FreshGame",
   "description": "Text chat interface with context memory.",
   "icon_name": "info",

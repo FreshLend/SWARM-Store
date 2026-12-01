@@ -3,6 +3,7 @@
   "description": "Текстовый интерфейс чата с памятью контекста.",
   "placeholder": "Введите сообщение...",
   "send": "Отправить",
+  "stop": "Остановить",
   "new_session": "Новый чат",
   "delete_session": "Удалить чат",
   "session_name_prompt": "Введите имя нового чата:",
@@ -13,5 +14,6 @@
   "ai": "ИИ",
   "session_exists": "Чат с таким именем уже существует.",
   "shift_enter": "(Shift+Enter для новой строки)",
-  "default_session": "По умолчанию"
+  "default_session": "По умолчанию",
+  "hide_tool_calls": "Скрывать вызовы и ответы инструментов"
 }

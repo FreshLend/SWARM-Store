@@ -1,0 +1,21 @@
+{
+  "name": "Web Search",
+  "description": "Allows AI to search the web and fetch page content.",
+  "settings": "Web Search Settings",
+  "backend": "Search Engine:",
+  "max_results": "Max Results:",
+  "auto_extract": "Automatically fetch top results",
+  "auto_extract_count": "Number of pages to fetch:",
+  "save": "Save Settings",
+  "saved": "Settings saved successfully.",
+  "missing_deps": "Missing Dependencies",
+  "missing_deps_text": "The following Python packages are required:",
+  "sys_prompt_intro": "You have access to web search and content extraction.",
+  "sys_prompt_search_syntax": "Search syntax: <|SEARCH: query | count=1 | offset=0|>",
+  "sys_prompt_search_args": "count - number of results to return (default {count}); offset - number of results to skip for paging.",
+  "sys_prompt_fetch_syntax": "Fetch syntax: <|FETCH: url | keywords=word1,word2 | offset=0 | count=5|>",
+  "sys_prompt_fetch_args": "keywords - return only matching lines with line numbers; offset - skip N matches (or characters when keywords are omitted); count - max matches (or characters when keywords are omitted, default 3000).",
+  "sys_prompt_hint": "Use keywords to find a specific fact without reading the whole page. Use offset to read the next chunk when the answer is not in the first one.",
+  "sys_prompt_engine": "Search engine: {backend}. Default results count: {count}.",
+  "sys_prompt_auto_extract": "After searching, automatically fetch content from the top {count} results."
+}

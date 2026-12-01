@@ -3,6 +3,7 @@
   "description": "Text chat interface with context memory.",
   "placeholder": "Type your message...",
   "send": "Send",
+  "stop": "Stop",
   "new_session": "New Chat",
   "delete_session": "Delete Chat",
   "session_name_prompt": "Enter new chat name:",
@@ -13,5 +14,6 @@
   "ai": "AI",
   "session_exists": "Chat with this name already exists.",
   "shift_enter": "(Shift+Enter for new line)",
-  "default_session": "Default"
+  "default_session": "Default",
+  "hide_tool_calls": "Hide tool calls and outputs"
 }
