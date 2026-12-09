@@ -2,10 +2,10 @@
 import os
 import platform
 import subprocess
-import threading
 import signal
 import html
 import re
+import threading
 from pathlib import Path
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QGroupBox,
@@ -30,6 +30,7 @@ _DATA_LINE_RE = re.compile(
     r"Local IP|Locale|Battery|Power|Processes|Users|Bios|Board|Chassis|Boot|Init)\b",
     re.I | re.M,
 )
+_TAG_RE = re.compile(r"<\|EXEC:(.*?)\|>", re.S)
 
 def _strip_ansi(text):
     if not text:
@@ -223,7 +224,7 @@ DEFAULT_WHITELIST = [
 ]
 
 class PCControlModule(BaseModule):
-    MAX_TOOL_ROUNDS = 8
+    MAX_TOOL_ROUNDS = 5
 
     def __init__(self):
         self.widget = None
@@ -238,84 +239,166 @@ class PCControlModule(BaseModule):
         self.blacklist = []
         self.whitelist = []
         self.security_mode = "blacklist"
-        self._tool_rounds = {}
-        self._limit_notified = {}
-        self._batch_ids = {}
         self._stop_events = {}
+        self._rounds = {}
+        self._limit_notified = {}
+        self._round_locks = {}
 
     def on_load(self, api):
         self._load_commands()
         self._load_security()
         api.event.connect(self._on_bus_event)
         self._update_system_prompt()
+
+    def on_shutdown(self):
+        for stop_event in list(self._stop_events.values()):
+            try:
+                stop_event.set()
+            except Exception:
+                pass
+        self._stop_events.clear()
+        self._rounds.clear()
+        self._limit_notified.clear()
+        self._round_locks.clear()
         try:
-            get_bus().call("chat.register_tool_pattern", r"<\|EXEC:\s*.*?\|>")
+            get_bus().call("ai.remove_system_prompt", "pc_control")
         except Exception:
             pass
+
+    def on_unload(self, api):
+        self.on_shutdown()
 
     def _get_os_info(self):
         system = platform.system()
         if system == "Windows":
             return "Windows", "powershell"
-        elif system == "Linux":
+        if system == "Linux":
             return "Linux", "bash"
-        elif system == "Darwin":
+        if system == "Darwin":
             return "macOS", "zsh"
         return system, "bash"
 
     def _update_system_prompt(self):
         is_allowed = self.settings.get("pc_control", "allow_exec", default=False)
-        
         if not is_allowed:
-            get_bus().call("ai.remove_system_prompt", "pc_control")
+            try:
+                get_bus().call("ai.remove_system_prompt", "pc_control")
+            except Exception:
+                pass
             return
-
-        os_name, shell = self._get_os_info()
-        
+        os_name, _ = self._get_os_info()
         prompt = (
             f"{T('sys_prompt_intro', os_name=os_name)}\n"
             f"{T('sys_prompt_exec')}\n"
             f"{T('sys_prompt_no_backticks')}\n"
             f"{T('sys_prompt_example')}\n"
         )
-
         if self.custom_cmds:
             prompt += f"\n{T('sys_prompt_custom')}\n"
             for cmd in self.custom_cmds:
                 prompt += f"- {cmd['name']}: {cmd['desc']} {T('sys_prompt_custom_runs', cmd=cmd['cmd'])}\n"
             prompt += f"{T('sys_prompt_custom_use')}\n"
-
-        get_bus().call("ai.add_system_prompt", "pc_control", prompt)
+        try:
+            get_bus().call("ai.add_system_prompt", "pc_control", prompt)
+        except Exception:
+            pass
 
     def _on_bus_event(self, name, payload):
+        session_name = payload.get("session_name", "Default")
         if name == "chat.user_message":
-            session_name = payload.get("session_name", "Default")
             old_event = self._stop_events.get(session_name)
             if old_event is not None:
                 old_event.set()
             self._stop_events[session_name] = threading.Event()
-            self._tool_rounds[session_name] = 0
+            self._rounds[session_name] = 0
             self._limit_notified[session_name] = False
             return
-
         if name == "chat.stop_generation":
-            session_name = payload.get("session_name", "Default")
             stop_event = self._stop_events.get(session_name)
             if stop_event is not None:
                 stop_event.set()
             return
-
+        if name == "module.loaded":
+            self._update_system_prompt()
+            return
         if name == "ai.generation_done":
-            text = payload.get("text", "")
-            session_name = payload.get("session_name", "Default")
-            self._process_commands(text, session_name)
+            self._handle_generation(payload.get("text", ""), session_name)
+            return
+
+    def _handle_generation(self, text, session_name):
+        if not text:
+            return
+        matches = _TAG_RE.findall(text)
+        if not matches:
+            return
+        stop_event = self._stop_events.get(session_name)
+        if stop_event is None:
+            stop_event = threading.Event()
+            self._stop_events[session_name] = stop_event
+        if stop_event.is_set():
+            return
+        rounds = self._rounds.get(session_name, 0)
+        if rounds >= self.MAX_TOOL_ROUNDS:
+            if not self._limit_notified.get(session_name):
+                self._limit_notified[session_name] = True
+                get_bus().emit_event(
+                    "chat.inject_message",
+                    content="`[EXEC]`:\nTool round limit reached. Do not call EXEC again in this turn.",
+                    is_tool=True,
+                    session_name=session_name,
+                )
+            return
+        self._rounds[session_name] = rounds + 1
+        bodies = [body.strip() for body in matches if body.strip()]
+        if not bodies:
+            return
+        threading.Thread(
+            target=self._run_tool_round,
+            args=(bodies, session_name, stop_event),
+            daemon=True,
+            name=f"pc-control-{session_name}",
+        ).start()
+
+    def _run_tool_round(self, bodies, session_name, stop_event):
+        if not bodies:
+            return
+
+        try:
+            get_bus().emit_event("chat.tool_started", session_name=session_name)
+        except Exception:
+            pass
+
+        results = []
+        for body in bodies:
+            if stop_event.is_set():
+                break
+            try:
+                result = self._execute_tool(body, session_name, stop_event)
+                results.append(result)
+            except Exception as exc:
+                results.append(f"`[EXEC Error]`:\n{exc}")
+
+        if results and not stop_event.is_set():
+            combined = "\n\n".join(results)
+            try:
+                get_bus().emit_event(
+                    "chat.inject_message",
+                    content=combined,
+                    is_tool=True,
+                    session_name=session_name,
+                )
+            except Exception:
+                pass
+
+        try:
+            get_bus().emit_event("chat.tool_finished", session_name=session_name)
+        except Exception:
+            pass
 
     def _is_blocked(self, cmd):
         cmd_lower = cmd.lower()
-
         if self.security_mode == "off":
             return False, "Security checks disabled"
-
         if self.security_mode == "whitelist":
             if re.search(r"[;&|`$<>()!{}\n\r]", cmd_lower):
                 return True, "Command chaining is not allowed in whitelist mode"
@@ -326,7 +409,6 @@ class PCControlModule(BaseModule):
                 if pattern.strip() and re.search(pattern, cmd_lower, re.IGNORECASE):
                     return False, "Allowed by whitelist"
             return True, "Not in whitelist"
-
         for pattern in self.blacklist:
             if pattern.strip() and re.search(pattern, cmd_lower, re.IGNORECASE):
                 return True, "Matched blacklist"
@@ -344,18 +426,15 @@ class PCControlModule(BaseModule):
         match = re.match(r'^("[^"]+"|\S+)(.*)$', command, re.S)
         if not match:
             return command
-
         exe = match.group(1)
         tail = match.group(2)
         base = exe.strip().strip('"').replace("/", "\\").split("\\")[-1].lower()
         tail_lower = tail.lower()
-
         if os_name == "Windows":
             if base in ("powershell", "powershell.exe", "pwsh", "pwsh.exe"):
                 if "-noprofile" not in tail_lower:
                     return f"{exe} -NoLogo -NoProfile -NonInteractive{tail}"
             return command
-
         if base in ("powershell", "powershell.exe", "pwsh", "pwsh.exe"):
             if "-noprofile" not in tail_lower:
                 return f"{exe} -NoLogo -NoProfile -NonInteractive{tail}"
@@ -373,7 +452,6 @@ class PCControlModule(BaseModule):
         elif base == "fish":
             if "--no-config" not in tail_lower:
                 return f"{exe} --no-config{tail}"
-
         return command
 
     @staticmethod
@@ -443,7 +521,6 @@ class PCControlModule(BaseModule):
         env.pop("BASH_ENV", None)
         env.pop("ENV", None)
         env["POWERSHELL_TELEMETRY_OPTOUT"] = "1"
-
         try:
             if os_name == "Windows" and command.lower().startswith("start"):
                 subprocess.Popen(command, shell=True, env=env)
@@ -457,7 +534,6 @@ class PCControlModule(BaseModule):
                     if "powershell" not in cmd_lower and "pwsh" not in cmd_lower:
                         if not cmd_lower.startswith("chcp"):
                             prepared = f"chcp 65001 > nul && {prepared}"
-
                     out, err, cancelled = self._exec_capture(prepared, env, stop_event)
                     if cancelled:
                         return "Execution cancelled."
@@ -471,112 +547,38 @@ class PCControlModule(BaseModule):
                     out_str = _clean_shell_output(out.decode("utf-8", errors="replace"), command)
                     err_str = _clean_shell_output(err.decode("utf-8", errors="replace"), command)
                     output = out_str or err_str
-
             if not output.strip():
                 output = "Command executed successfully (no output)."
             if len(output) > 4000:
                 output = output[:4000] + "\n... [output truncated]"
         except Exception as e:
             output = f"Execution failed: {e}"
-
         output = output.replace("&quot;", '"').replace("&amp;", "&")
         output = output.replace("&#x27;", "'").replace("&#x22;", '"')
         return output
 
-    def _process_commands(self, text, session_name):
-        pattern = r"<\|EXEC:\s*(.*?)\s*\|>"
-        matches = re.findall(pattern, text)
-
-        if not matches:
-            self._tool_rounds[session_name] = 0
-            self._limit_notified[session_name] = False
-            return
-
-        commands = []
-        seen = set()
-        for raw in matches:
-            cmd = self._normalize_command(raw)
-            if cmd and cmd not in seen:
-                seen.add(cmd)
-                commands.append(cmd)
-
-        if not commands:
-            return
-
-        stop_event = self._stop_events.get(session_name)
-        if stop_event is None:
-            stop_event = threading.Event()
-            self._stop_events[session_name] = stop_event
-        if stop_event.is_set():
-            return
-
-        rounds = self._tool_rounds.get(session_name, 0) + 1
-        self._tool_rounds[session_name] = rounds
-
-        if rounds > self.MAX_TOOL_ROUNDS:
-            if not self._limit_notified.get(session_name, False):
-                self._limit_notified[session_name] = True
-                get_bus().emit_event(
-                    "chat.inject_message",
-                    text=(
-                        "`[Tool Limit]`:\n"
-                        f"Tool call limit reached ({self.MAX_TOOL_ROUNDS} rounds). "
-                        "Do not call tools again. Reply to the user using the results already received."
-                    ),
-                    session_name=session_name,
-                    is_tool=True
-                )
-            return
-
-        batch_id = self._batch_ids.get(session_name, 0) + 1
-        self._batch_ids[session_name] = batch_id
-        results = [None] * len(commands)
-        lock = threading.Lock()
-        state = {"remaining": len(commands)}
-
-        get_bus().emit_event("chat.tool_started", session_name=session_name)
-
-        def finish(index, command, output):
-            results[index] = f"`[System Output for '{command}']`:\n{output}"
-            with lock:
-                state["remaining"] -= 1
-                done = state["remaining"] == 0
-            if not done:
-                return
-            try:
-                if not stop_event.is_set() and self._batch_ids.get(session_name) == batch_id:
-                    combined = "\n\n".join(item for item in results if item)
-                    get_bus().emit_event(
-                        "chat.inject_message",
-                        text=combined,
-                        session_name=session_name,
-                        is_tool=True
-                    )
-            finally:
-                get_bus().emit_event("chat.tool_finished", session_name=session_name)
-
-        for index, cmd in enumerate(commands):
-            if stop_event.is_set():
-                finish(index, cmd, "Execution cancelled.")
-                continue
-
-            is_blocked, reason = self._is_blocked(cmd)
-
-            if is_blocked:
-                finish(index, cmd, f"Blocked by security policy ({reason}).")
-                continue
-
-            def run_cmd(command, idx):
-                finish(idx, command, self._run_command(command, stop_event))
-
-            threading.Thread(target=run_cmd, args=(cmd, index), daemon=True).start()
+    def _execute_tool(self, body, session_name, stop_event=None):
+        if not self.settings.get("pc_control", "allow_exec", default=False):
+            return "`[EXEC]`:\nExecution is disabled. Enable PC Control first."
+        cmd = self._normalize_command(body)
+        if not cmd:
+            return "`[EXEC]`:\nEmpty command."
+        if stop_event is not None and stop_event.is_set():
+            return "Execution cancelled."
+        is_blocked, reason = self._is_blocked(cmd)
+        if is_blocked:
+            return f"`[EXEC Blocked]`:\nSecurity policy ({reason})."
+        event = stop_event if stop_event is not None else threading.Event()
+        output = self._run_command(cmd, event)
+        return f"`[System Output for '{cmd}']`:\n{output}"
 
     def _load_commands(self):
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
         if CONFIG_FILE.exists():
             try:
                 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                    self.custom_cmds = json.load(f)
+                    data = json.load(f)
+                    self.custom_cmds = data if isinstance(data, list) else []
             except Exception:
                 self.custom_cmds = []
         else:
@@ -618,7 +620,7 @@ class PCControlModule(BaseModule):
             json.dump({
                 "mode": self.security_mode,
                 "blacklist": self.blacklist,
-                "whitelist": self.whitelist
+                "whitelist": self.whitelist,
             }, f, ensure_ascii=False, indent=2)
 
     def create_widget(self) -> QWidget:
@@ -626,15 +628,12 @@ class PCControlModule(BaseModule):
         layout = QVBoxLayout(self.widget)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
-
         group_main = QGroupBox(T("settings"))
         form_main = QFormLayout(group_main)
-
         self.allow_exec_chk = QCheckBox(T("allow_exec"))
         self.allow_exec_chk.setChecked(self.settings.get("pc_control", "allow_exec", default=False))
         self.allow_exec_chk.toggled.connect(self._on_toggle_exec)
         form_main.addRow(self.allow_exec_chk)
-
         self.mode_box = QComboBox()
         self.mode_box.addItem(T("mode_off"), "off")
         self.mode_box.addItem(T("mode_blacklist"), "blacklist")
@@ -643,24 +642,17 @@ class PCControlModule(BaseModule):
         self.mode_box.setCurrentIndex(mode_index)
         self.mode_box.currentIndexChanged.connect(self._on_mode_changed)
         form_main.addRow(T("security_mode"), self.mode_box)
-
         layout.addWidget(group_main)
-
         tabs_security = QTabWidget()
-        
         self.blacklist_edit = QPlainTextEdit()
         self.blacklist_edit.setPlainText("\n".join(self.blacklist))
         tabs_security.addTab(self.blacklist_edit, T("blacklist"))
-
         self.whitelist_edit = QPlainTextEdit()
         self.whitelist_edit.setPlainText("\n".join(self.whitelist))
         tabs_security.addTab(self.whitelist_edit, T("whitelist"))
-
         layout.addWidget(tabs_security)
-
         group_cmds = QGroupBox(T("custom_cmds"))
         vbox_cmds = QVBoxLayout(group_cmds)
-
         self.cmd_table = QTableWidget()
         self.cmd_table.setColumnCount(3)
         self.cmd_table.setHorizontalHeaderLabels([T("col_name"), T("col_desc"), T("col_cmd")])
@@ -668,7 +660,6 @@ class PCControlModule(BaseModule):
         self.cmd_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.cmd_table.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
         vbox_cmds.addWidget(self.cmd_table)
-
         btn_layout = QHBoxLayout()
         add_btn = QPushButton(T("add_cmd"))
         add_btn.clicked.connect(self._add_cmd_row)
@@ -680,17 +671,16 @@ class PCControlModule(BaseModule):
         btn_layout.addStretch()
         btn_layout.addWidget(del_btn)
         vbox_cmds.addLayout(btn_layout)
-
         layout.addWidget(group_cmds)
-
         self.lbl_status = QLabel(T("status_active") if self.allow_exec_chk.isChecked() else T("status_inactive"))
-        self.lbl_status.setStyleSheet("font-weight: bold; color: #10b981;" if self.allow_exec_chk.isChecked() else "font-weight: bold; color: #ff4d6d;")
+        self.lbl_status.setStyleSheet(
+            "font-weight: bold; color: #10b981;" if self.allow_exec_chk.isChecked()
+            else "font-weight: bold; color: #ff4d6d;"
+        )
         layout.addWidget(self.lbl_status)
-
         save_btn = QPushButton(T("save"))
         save_btn.clicked.connect(self._save_all)
         layout.addWidget(save_btn)
-
         self._refresh_table()
         self._update_system_prompt()
         return self.widget
@@ -703,12 +693,10 @@ class PCControlModule(BaseModule):
         self.mode_box.setItemText(1, T("mode_blacklist"))
         self.mode_box.setItemText(2, T("mode_whitelist"))
         self.cmd_table.setHorizontalHeaderLabels([T("col_name"), T("col_desc"), T("col_cmd")])
-        
         if self.allow_exec_chk.isChecked():
             self.lbl_status.setText(T("status_active"))
         else:
             self.lbl_status.setText(T("status_inactive"))
-            
         self._update_system_prompt()
 
     def _refresh_table(self):
@@ -745,27 +733,15 @@ class PCControlModule(BaseModule):
             name = self.cmd_table.item(i, 0)
             desc = self.cmd_table.item(i, 1)
             cmd = self.cmd_table.item(i, 2)
-            
-            if name and cmd:
+            if name and cmd and name.text().strip() and cmd.text().strip():
                 self.custom_cmds.append({
                     "name": name.text().strip(),
                     "desc": desc.text().strip() if desc else "",
-                    "cmd": cmd.text().strip()
+                    "cmd": cmd.text().strip(),
                 })
-        
         self.blacklist = [line.strip() for line in self.blacklist_edit.toPlainText().splitlines() if line.strip()]
         self.whitelist = [line.strip() for line in self.whitelist_edit.toPlainText().splitlines() if line.strip()]
-        
         self._save_commands()
         self._save_security()
         self._update_system_prompt()
         QMessageBox.information(self.widget, T("settings"), T("saved"))
-
-    def on_shutdown(self):
-        for stop_event in self._stop_events.values():
-            stop_event.set()
-        try:
-            get_bus().call("ai.remove_system_prompt", "pc_control")
-            get_bus().call("chat.unregister_tool_pattern", r"<\|EXEC:\s*.*?\|>")
-        except Exception:
-            pass

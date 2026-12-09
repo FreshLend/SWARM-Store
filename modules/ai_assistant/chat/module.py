@@ -2,15 +2,17 @@ import threading
 import json
 import re
 import html
+import base64
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from pathlib import Path
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QScrollArea, QListWidget, QListWidgetItem,
     QTextEdit, QPushButton, QInputDialog, QMessageBox,
-    QLabel, QFrame, QSizePolicy, QSplitter, QCheckBox
+    QLabel, QFrame, QSizePolicy, QSplitter, QCheckBox, QFileDialog
 )
 from PySide6.QtCore import Qt, Signal, QObject, QTimer, QSize
-from PySide6.QtGui import QFont, QTextOption, QTextDocument
+from PySide6.QtGui import QFont, QTextOption, QTextDocument, QImage, QTextCursor
 from core.base_module import BaseModule
 from core.module_api import get_bus
 from core.settings import get_settings
@@ -21,6 +23,19 @@ def T(key, **kwargs):
     return tr(key, module="chat", **kwargs)
 
 SESSIONS_FILE = Path("config") / "chat_sessions.json"
+
+class ToolCancel:
+    def __init__(self, parent=None):
+        self.parent = parent
+        self.local = threading.Event()
+
+    def is_set(self):
+        if self.local.is_set():
+            return True
+        return bool(self.parent is not None and self.parent.is_set())
+
+    def set(self):
+        self.local.set()
 
 class ChatInput(QTextEdit):
     send_triggered = Signal()
@@ -67,9 +82,7 @@ class WrappedLabel(QLabel):
         return int(doc.size().height())
 
 class MessageBubble(QWidget):
-    TOOL_TAG_RE = re.compile(r'(&lt;\|\s*(?:EXEC|SEARCH|FETCH)\s*:.*?\|&gt;)', re.I | re.S)
-
-    def __init__(self, text, is_user, is_tool=False):
+    def __init__(self, content, is_user, is_tool=False):
         super().__init__()
         self.is_tool = is_tool
         self.outer_layout = QHBoxLayout(self)
@@ -108,7 +121,7 @@ class MessageBubble(QWidget):
             self.outer_layout.addStretch()
             
         self.label.setStyleSheet(f"background: transparent; color: {text_color};")
-        self.setText(text)
+        self.setContent(content)
 
     @staticmethod
     def _inject_wrap(text):
@@ -117,33 +130,53 @@ class MessageBubble(QWidget):
             parts[i] = re.sub(r'([^\s]{25})', r'\1&#8203;', parts[i])
         return ''.join(parts)
 
-    def setText(self, text, is_markdown=False):
-        if not text:
-            self.label.setText("")
-            return
-        
-        text = html.unescape(text)
-        safe_text = html.escape(text, quote=False)
-        
-        safe_text = safe_text.replace("&amp;quot;", '"').replace("&amp;quote;", '"')
-        safe_text = safe_text.replace("&quot;", '"').replace("&quote;", '"')
-        safe_text = safe_text.replace("&#x27;", "'").replace("&#x22;", '"')
+    def setContent(self, content, is_markdown=False, hide_tags=False):
+        if isinstance(content, list):
+            html_parts = []
+            for item in content:
+                if isinstance(item, dict):
+                    if item.get("type") == "text":
+                        t = html.escape(item.get("text", ""), quote=False)
+                        html_parts.append(t.replace("\n", "<br>"))
+                    elif item.get("type") == "image_url":
+                        url = item.get("image_url", {}).get("url", "")
+                        html_parts.append(f'<br><img src="{url}" width="200"><br>')
+            safe_text = "".join(html_parts)
+        else:
+            text = str(content or "")
+            text = html.unescape(text)
+            safe_text = html.escape(text, quote=False)
+            safe_text = safe_text.replace("&amp;quot;", '"').replace("&amp;quote;", '"')
+            safe_text = safe_text.replace("&quot;", '"').replace("&quote;", '"')
+            safe_text = safe_text.replace("&#x27;", "'").replace("&#x22;", '"')
 
-        if is_markdown:
-            safe_text = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', safe_text)
-            safe_text = re.sub(r'(?<!\*)\*(?!\*)(.*?)(?<!\*)\*(?!\*)', r'<i>\1</i>', safe_text)
+            if hide_tags and not self.is_tool:
+                safe_text = re.sub(r'&lt;\|.*?\|&gt;', '', safe_text).strip()
+                if not safe_text:
+                    self.label.setText("")
+                    self.label.updateGeometry()
+                    return
 
-        safe_text = safe_text.replace("\n", "<br>")
+            if is_markdown:
+                safe_text = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', safe_text)
+                safe_text = re.sub(r'(?<!\*)\*(?!\*)(.*?)(?<!\*)\*(?!\*)', r'<i>\1</i>', safe_text)
 
-        tag_style = (
-            f"background-color:{color('bg4')}; color:{color('warning')}; "
-            f"font-family:Consolas; border-radius:4px; padding:0 3px;"
-        )
-        safe_text = self.TOOL_TAG_RE.sub(
-            lambda m: f'<span style="{tag_style}">{m.group(1)}</span>',
-            safe_text
-        )
-        safe_text = self._inject_wrap(safe_text)
+            safe_text = safe_text.replace("\n", "<br>")
+
+            if self.is_tool:
+                tag_style = (
+                    f"background-color:{color('bg4')}; color:{color('warning')}; "
+                    f"font-family:Consolas; border-radius:4px; padding:0 3px;"
+                )
+                safe_text = f'<span style="{tag_style}">{safe_text}</span>'
+            elif not hide_tags:
+                tag_style = (
+                    f"background-color:{color('bg2')}; color:{color('warning')}; "
+                    f"font-family:Consolas; border-radius:4px; padding:0 3px; border: 1px solid {color('border')};"
+                )
+                safe_text = re.sub(r'(&lt;\|.*?\|&gt;)', rf'<span style="{tag_style}">\1</span>', safe_text)
+
+            safe_text = self._inject_wrap(safe_text)
             
         self.label.setText(safe_text)
         self.label.updateGeometry()
@@ -151,7 +184,7 @@ class MessageBubble(QWidget):
 class ChatSignals(QObject):
     token_received = Signal(str, str, int)
     finished = Signal(str, str, int)
-    inject_received = Signal(str, str, bool)
+    inject_received = Signal(str, str, bool, object)
     tool_started = Signal(str)
     tool_finished = Signal(str)
 
@@ -163,6 +196,7 @@ class ChatModule(BaseModule):
         self.chat_layout = None
         self.input_field = None
         self.send_btn = None
+        self.attach_btn = None
         self.sessions_list = None
         self.sessions = {}
         self.current_session = "Default"
@@ -171,13 +205,18 @@ class ChatModule(BaseModule):
         self.is_thinking = False
         self.hide_tool_calls = False
         self.hide_tool_calls_chk = None
-        self.tool_patterns = []
+        self.tool_handlers = {}
+        self.tool_rounds = {}
+        self.tool_limit_notified = {}
+        self.MAX_TOOL_ROUNDS = 5
+        self.pending_attachments = []
         
         self.active_generations = set()
         self.cancelled_sessions = set()
         self.stop_events = {}
         self.pending = {}
         self.tool_activity = {}
+        self.tool_status_bubble = None
         self.generation_ids = {}
         
         self.signals = ChatSignals()
@@ -196,43 +235,25 @@ class ChatModule(BaseModule):
             "chat.get_sessions() -> list[str]"
         )
         api.register_service(
-            self.name, "chat.register_tool_pattern", self._register_tool_pattern,
-            "chat.register_tool_pattern(regex)"
+            self.name, "chat.register_tool", self.register_tool,
+            "chat.register_tool(name, handler)"
         )
         api.register_service(
-            self.name, "chat.unregister_tool_pattern", self._unregister_tool_pattern,
-            "chat.unregister_tool_pattern(regex)"
+            self.name, "chat.unregister_tool", self.unregister_tool,
+            "chat.unregister_tool(name)"
         )
 
-    def _register_tool_pattern(self, regex):
-        if regex not in self.tool_patterns:
-            self.tool_patterns.append(regex)
+    def on_shutdown(self):
+        try:
+            get_bus().emit_event("chat.stop_generation")
+        except Exception:
+            pass
 
-    def _unregister_tool_pattern(self, regex):
-        if regex in self.tool_patterns:
-            self.tool_patterns.remove(regex)
+    def register_tool(self, name, handler):
+        self.tool_handlers[str(name).upper()] = handler
 
-    def _strip_tool_tags(self, text):
-        if not text:
-            return text
-        for pattern in self.tool_patterns:
-            text = re.sub(pattern, "", text, flags=re.I | re.S)
-        return text.strip()
-
-    @staticmethod
-    def _looks_like_tool_result(text):
-        if not text:
-            return False
-        head = text.lstrip()
-        prefixes = (
-            "`[System Output",
-            "`[Search Results",
-            "`[Search Error",
-            "`[Fetch Error",
-            "`[Fetched Content",
-            "`[Tool Limit",
-        )
-        return any(head.startswith(prefix) for prefix in prefixes)
+    def unregister_tool(self, name):
+        self.tool_handlers.pop(str(name).upper(), None)
 
     def _on_bus_event(self, name, payload):
         target_session = payload.get("session_name", self.current_session)
@@ -247,30 +268,72 @@ class ChatModule(BaseModule):
 
         if name != "chat.inject_message":
             return
-        text = payload.get("text", "").strip()
+        content = payload.get("text", payload.get("content", ""))
         is_tool = payload.get("is_tool", False)
         if is_tool and target_session in self.cancelled_sessions:
             return
-        if text:
-            self.signals.inject_received.emit(text, target_session, is_tool)
+        if content:
+            self.signals.inject_received.emit(content, target_session, is_tool, payload.get("images"))
 
     def _on_tool_started(self, session_name):
         if session_name in self.cancelled_sessions:
             return
-        self.tool_activity[session_name] = self.tool_activity.get(session_name, 0) + 1
+        count = self.tool_activity.get(session_name, 0) + 1
+        self.tool_activity[session_name] = count
+        
         if self.current_session == session_name:
             self._update_ui_state()
+            if self.widget:
+                if not self.tool_status_bubble:
+                    self.tool_status_bubble = MessageBubble(f"{T('executing_tools')}", is_user=False)
+                    self.tool_status_bubble.label.setStyleSheet(f"background: transparent; color: {color('fg_dim')}; font-style: italic;")
+                    self.chat_layout.addWidget(self.tool_status_bubble)
+                    self._scroll_to_bottom()
+                else:
+                    self.tool_status_bubble.setContent(f"{T('executing_tools')} ({count})...", is_markdown=False)
 
     def _on_tool_finished(self, session_name):
         count = self.tool_activity.get(session_name, 0) - 1
         if count > 0:
             self.tool_activity[session_name] = count
+            if self.current_session == session_name and self.tool_status_bubble:
+                self.tool_status_bubble.setContent(f"{T('executing_tools')} ({count})...", is_markdown=False)
         else:
             self.tool_activity.pop(session_name, None)
+            if self.current_session == session_name and self.tool_status_bubble:
+                self.chat_layout.removeWidget(self.tool_status_bubble)
+                self.tool_status_bubble.deleteLater()
+                self.tool_status_bubble = None
+                
         if self.current_session == session_name:
             self._update_ui_state()
 
-    def _handle_injection(self, text, target_session, is_tool):
+        if self.tool_activity.get(session_name, 0) == 0:
+            queue = self.pending.get(session_name)
+            if queue:
+                combined_content = []
+                update_ui = False
+                is_tool_flag = True
+                imgs = None
+                
+                while queue:
+                    content, ui_upd, is_t, i = queue.popleft()
+                    if content:
+                        combined_content.append(str(content))
+                    update_ui = update_ui or ui_upd
+                    if not is_t:
+                        is_tool_flag = False
+                    if i:
+                        imgs = i
+                        
+                self.pending.pop(session_name, None)
+                
+                if combined_content:
+                    final_content = "\n\n".join(combined_content)
+                    show = bool(update_ui and self.widget and self.current_session == session_name)
+                    self._process_user_message(final_content, session_name, update_ui=show, is_tool=is_tool_flag, images=imgs)
+
+    def _handle_injection(self, content, target_session, is_tool, images=None):
         if target_session not in self.sessions:
             self.sessions[target_session] = []
 
@@ -295,7 +358,12 @@ class ChatModule(BaseModule):
                 self._render_current_session()
 
         show = bool(self.widget and self.current_session == target_session)
-        self._process_user_message(text, target_session, update_ui=show, is_tool=is_tool)
+
+        if is_tool and self.tool_activity.get(target_session, 0) > 0:
+            self.pending.setdefault(target_session, deque()).append((content, show, is_tool, images))
+            return
+
+        self._process_user_message(content, target_session, update_ui=show, is_tool=is_tool, images=images)
 
     def create_widget(self) -> QWidget:
         self.widget = QWidget()
@@ -335,7 +403,6 @@ class ChatModule(BaseModule):
         sidebar_layout.addWidget(del_btn)
 
         self.current_session = T("default_session")
-
         splitter.addWidget(sidebar_widget)
 
         chat_widget = QWidget()
@@ -366,10 +433,18 @@ class ChatModule(BaseModule):
         self.input_field.send_triggered.connect(self._on_send_clicked)
         bottom.addWidget(self.input_field, 1)
 
+        btn_v_layout = QVBoxLayout()
+        self.attach_btn = QPushButton("📎")
+        self.attach_btn.setFixedSize(40, 38)
+        self.attach_btn.clicked.connect(self._on_attach_clicked)
+        
         self.send_btn = QPushButton(T("send"))
-        self.send_btn.setFixedHeight(80)
+        self.send_btn.setFixedHeight(38)
         self.send_btn.clicked.connect(self._on_send_clicked)
-        bottom.addWidget(self.send_btn)
+        
+        btn_v_layout.addWidget(self.attach_btn)
+        btn_v_layout.addWidget(self.send_btn)
+        bottom.addLayout(btn_v_layout)
 
         chat_layout.addLayout(bottom)
         splitter.addWidget(chat_widget)
@@ -379,9 +454,27 @@ class ChatModule(BaseModule):
         splitter.setStretchFactor(1, 1)
         
         main_layout.addWidget(splitter)
-
         self._load_sessions()
         return self.widget
+
+    def _on_attach_clicked(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self.widget, "Select Images", "", "Images (*.png *.jpg *.jpeg *.webp)"
+        )
+        if not files:
+            return
+        for f in files:
+            try:
+                with open(f, "rb") as image_file:
+                    encoded = base64.b64encode(image_file.read()).decode('utf-8')
+                    ext = f.split('.')[-1].lower()
+                    mime = f"image/{ext}" if ext in ["png", "jpg", "jpeg", "webp"] else "image/jpeg"
+                    data_url = f"data:{mime};base64,{encoded}"
+                    self.pending_attachments.append(data_url)
+            except Exception:
+                pass
+        if self.pending_attachments and self.input_field:
+            self.input_field.setPlaceholderText(f"Attached images: {len(self.pending_attachments)}")
 
     def _on_hide_tool_calls_toggled(self, checked):
         self.hide_tool_calls = checked
@@ -391,7 +484,6 @@ class ChatModule(BaseModule):
     def _load_sessions(self):
         SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
         default_name = T("default_session")
-        
         if SESSIONS_FILE.exists():
             try:
                 with open(SESSIONS_FILE, "r", encoding="utf-8") as f:
@@ -437,7 +529,6 @@ class ChatModule(BaseModule):
         if name in self.sessions:
             QMessageBox.warning(self.widget, T("new_session"), T("session_exists"))
             return
-        
         self.sessions[name] = []
         self._save_sessions()
         self.current_session = name
@@ -450,25 +541,20 @@ class ChatModule(BaseModule):
                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.Yes:
             session_to_delete = self.current_session
-
             self.cancelled_sessions.add(session_to_delete)
             if session_to_delete in self.stop_events:
                 self.stop_events[session_to_delete].set()
             self.active_generations.discard(session_to_delete)
             self.tool_activity.pop(session_to_delete, None)
             self.generation_ids.pop(session_to_delete, None)
-
             try:
                 get_bus().emit_event("chat.stop_generation", session_name=session_to_delete)
             except Exception:
                 pass
-
             self.pending.pop(session_to_delete, None)
             del self.sessions[session_to_delete]
-            
             if not self.sessions:
                 self.sessions = {T("default_session"): []}
-                
             self.current_session = list(self.sessions.keys())[0]
             self._save_sessions()
             self._refresh_sessions_list()
@@ -520,6 +606,9 @@ class ChatModule(BaseModule):
         if self.current_ai_bubble:
             self.current_ai_bubble.setVisible(False)
             self.current_ai_bubble = None
+        if self.tool_status_bubble:
+            self.tool_status_bubble.deleteLater()
+            self.tool_status_bubble = None
         try:
             get_bus().emit_event("chat.stop_generation", session_name=session_name)
         except Exception:
@@ -529,33 +618,30 @@ class ChatModule(BaseModule):
     def _render_current_session(self):
         self._clear_layout(self.chat_layout)
         self.current_ai_bubble = None
+        self.tool_status_bubble = None
         self.current_ai_text = ""
-
         history = self.sessions.get(self.current_session, [])
         for msg in history:
             role = msg.get("role")
-            content = msg.get("content", "").strip()
-            is_tool = msg.get("is_tool", False) or self._looks_like_tool_result(content)
+            content = msg.get("content", "")
+            is_tool = bool(msg.get("is_tool", False))
             if self.hide_tool_calls and is_tool:
                 continue
-
-            if self.hide_tool_calls:
-                content = self._strip_tool_tags(content)
-            if not content:
-                continue
-
             is_user = (role == "user")
+            if not is_user and self.hide_tool_calls:
+                stripped = re.sub(r"<\|.*?\|>", "", str(content)).strip()
+                if not stripped:
+                    continue
             bubble = MessageBubble(content, is_user, is_tool=is_tool)
             if not is_user:
-                bubble.setText(content, is_markdown=True)
+                bubble.setContent(content, is_markdown=True, hide_tags=self.hide_tool_calls)
             self.chat_layout.addWidget(bubble)
-
         self._update_ui_state()
         self._scroll_to_bottom()
 
     def retranslate(self):
         if self.widget:
-            self.input_field.setPlaceholderText(T("placeholder") + " " + T("shift_enter"))
+            self.input_field.setPlaceholderText(T("placeholder") + " (Shift+Enter for new line)")
             if self.hide_tool_calls_chk:
                 self.hide_tool_calls_chk.setText(T("hide_tool_calls"))
             self._update_ui_state()
@@ -586,12 +672,11 @@ class ChatModule(BaseModule):
                 f"border-radius: 12px; border-bottom-left-radius: 2px; }}"
             )
             self.current_ai_bubble.label.setStyleSheet(f"background: transparent; color: {color('fg')};")
-            self.current_ai_bubble.setText("", is_markdown=False)
+            self.current_ai_bubble.setContent("", is_markdown=False, hide_tags=False)
 
         self.current_ai_text += token
         if self.current_ai_bubble:
-            display = self._strip_tool_tags(self.current_ai_text) if self.hide_tool_calls else self.current_ai_text
-            self.current_ai_bubble.setText(display, is_markdown=False)
+            self.current_ai_bubble.setContent(self.current_ai_text, is_markdown=False, hide_tags=self.hide_tool_calls)
         
         if self.scroll_area:
             sb = self.scroll_area.verticalScrollBar()
@@ -601,7 +686,6 @@ class ChatModule(BaseModule):
     def _on_ai_finished(self, full_text, session_name, gen_id):
         if self.generation_ids.get(session_name) != gen_id:
             return
-
         if session_name not in self.sessions:
             self.active_generations.discard(session_name)
             self.stop_events.pop(session_name, None)
@@ -623,31 +707,37 @@ class ChatModule(BaseModule):
 
         clean_text = full_text.strip()
         if clean_text:
-            self.sessions[session_name].append({"role": "assistant", "content": clean_text, "is_tool": False})
+            self.sessions[session_name].append({
+                "role": "assistant",
+                "content": clean_text,
+                "is_tool": False,
+            })
             self._save_sessions()
         
         if self.current_session == session_name:
             self.is_thinking = False
             self.current_ai_text = ""
             if self.current_ai_bubble and self.widget:
-                display = self._strip_tool_tags(clean_text) if self.hide_tool_calls else clean_text
-                self.current_ai_bubble.setVisible(bool(display.strip()))
-                self.current_ai_bubble.setText(display, is_markdown=True)
+                display_text = clean_text
+                if self.hide_tool_calls:
+                    display_text = re.sub(r"<\|.*?\|>", "", display_text).strip()
+                
+                self.current_ai_bubble.setVisible(bool(display_text))
+                self.current_ai_bubble.setContent(display_text, is_markdown=True, hide_tags=False)
                 self._scroll_to_bottom()
             self.current_ai_bubble = None
 
         queue = self.pending.get(session_name)
         if queue:
-            text, update_ui, is_tool = queue.popleft()
+            content, update_ui, is_tool, imgs = queue.popleft()
             if not queue:
                 self.pending.pop(session_name, None)
             show = bool(update_ui and self.widget and self.current_session == session_name)
-            self._start_user_message(text, session_name, show, is_tool)
+            self._start_user_message(content, session_name, show, is_tool, imgs)
             return
 
         self.active_generations.discard(session_name)
         self.stop_events.pop(session_name, None)
-
         if self.current_session == session_name:
             self._update_ui_state()
             if self.widget:
@@ -657,16 +747,25 @@ class ChatModule(BaseModule):
         if self._is_busy(self.current_session):
             return
         text = self.input_field.toPlainText().strip()
-        if not text:
+        if not text and not self.pending_attachments:
             return
         self.input_field.clear()
+        
+        content = text
+        if self.pending_attachments:
+            content = [{"type": "text", "text": text}]
+            for img_url in self.pending_attachments:
+                content.append({"type": "image_url", "image_url": {"url": img_url}})
+            self.pending_attachments = []
+            self.input_field.setPlaceholderText(T("placeholder") + " (Shift+Enter for new line)")
+
         try:
             get_bus().emit_event("chat.user_message", session_name=self.current_session)
         except Exception:
             pass
-        self._process_user_message(text, self.current_session, update_ui=True, is_tool=False)
+        self._process_user_message(content, self.current_session, update_ui=True, is_tool=False)
 
-    def _process_user_message(self, text, session_name=None, update_ui=True, is_tool=False):
+    def _process_user_message(self, content, session_name=None, update_ui=True, is_tool=False, images=None):
         if session_name is None:
             session_name = self.current_session
         if session_name not in self.sessions:
@@ -678,25 +777,34 @@ class ChatModule(BaseModule):
             self.cancelled_sessions.discard(session_name)
 
         if session_name in self.active_generations:
-            self.pending.setdefault(session_name, deque()).append((text, update_ui, is_tool))
+            self.pending.setdefault(session_name, deque()).append((content, update_ui, is_tool, images))
             return
 
-        self._start_user_message(text, session_name, update_ui, is_tool)
+        self._start_user_message(content, session_name, update_ui, is_tool, images)
 
-    def _start_user_message(self, text, session_name, update_ui=True, is_tool=False):
+    def _start_user_message(self, content, session_name, update_ui=True, is_tool=False, images=None):
         if session_name not in self.sessions:
             self.sessions[session_name] = []
+
+        if not is_tool:
+            self.tool_rounds[session_name] = 0
+            self.tool_limit_notified[session_name] = False
+
+        if images and isinstance(content, str):
+            payload_content = [{"type": "text", "text": content}]
+            for img_url in images:
+                payload_content.append({"type": "image_url", "image_url": {"url": img_url}})
+            content = payload_content
 
         gen_id = self.generation_ids.get(session_name, 0) + 1
         self.generation_ids[session_name] = gen_id
 
         show = bool(update_ui and self.widget and self.current_session == session_name)
         hide_this = self.hide_tool_calls and is_tool
-        display_text = self._strip_tool_tags(text) if self.hide_tool_calls else text
 
         if show:
-            if not hide_this and display_text.strip():
-                user_bubble = MessageBubble(display_text, is_user=True, is_tool=is_tool)
+            if not hide_this:
+                user_bubble = MessageBubble(content, is_user=True, is_tool=is_tool)
                 self.chat_layout.addWidget(user_bubble)
             
             self.current_ai_text = ""
@@ -714,7 +822,7 @@ class ChatModule(BaseModule):
             self.current_ai_text = ""
             self.is_thinking = False
 
-        self.sessions[session_name].append({"role": "user", "content": text, "is_tool": is_tool})
+        self.sessions[session_name].append({"role": "user", "content": content, "is_tool": is_tool})
         self._save_sessions()
 
         try:
@@ -723,7 +831,10 @@ class ChatModule(BaseModule):
                 self._on_ai_finished(f"[Error: {T('no_ai')}]", session_name, gen_id)
                 return
 
-            messages = list(self.sessions[session_name])
+            messages = [
+                {"role": item.get("role", "user"), "content": item.get("content", "")}
+                for item in self.sessions[session_name]
+            ]
             
             self.active_generations.add(session_name)
             self.stop_events[session_name] = threading.Event()
@@ -746,9 +857,9 @@ class ChatModule(BaseModule):
 
         try:
             result = get_bus().call("ai.generate", messages, callback, session_name=session_name)
-            
             if result.get("ok"):
-                self.signals.finished.emit(result.get("text", ""), session_name, gen_id)
+                text = result.get("text", "")
+                self.signals.finished.emit(text, session_name, gen_id)
             else:
                 err = result.get("error", "")
                 if "__cancelled__" in err or stop_event.is_set():

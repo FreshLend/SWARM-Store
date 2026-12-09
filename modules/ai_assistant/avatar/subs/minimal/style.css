@@ -1,0 +1,27 @@
+#subtitles {
+  bottom: 4%;
+  font-family: "Segoe UI", "Noto Sans", system-ui, sans-serif;
+}
+
+#subtitle-text {
+  padding: 4px 10px;
+  color: #f4f7ff;
+  font-size: clamp(15px, 2vw, 26px);
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.9), 0 0 2px rgba(0, 0, 0, 0.9);
+}
+
+#subtitle-text.enter {
+  animation: sub-fade 0.22s ease-out;
+}
+
+@keyframes sub-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}

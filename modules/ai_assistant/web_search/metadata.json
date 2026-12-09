@@ -1,11 +1,11 @@
 {
   "name": "Web Search",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "FreshGame",
   "description": "Allows AI to search the web and fetch page content.",
   "icon_name": "globe",
   "dependencies": {
-    "ai_control": ">=1.1.0",
-    "chat": ">=1.3.0"
+    "ai_control": ">=1.2.0",
+    "chat": ">=1.4.0"
   }
 }

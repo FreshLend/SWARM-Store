@@ -5,7 +5,7 @@ import sys
 import subprocess
 from pathlib import Path
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QLineEdit, QTextEdit, 
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QLineEdit, QTextEdit,
     QPushButton, QGroupBox, QFormLayout, QMessageBox
 )
 from PySide6.QtCore import Qt
@@ -19,7 +19,7 @@ def T(key, **kwargs):
 
 CONFIG_DIR = Path("config")
 KEY_FILE = CONFIG_DIR / "ai_key.bin"
-MODELS_DIR = Path("models")
+MODELS_DIR = Path(__file__).resolve().parent / "models"
 
 class AIControlModule(BaseModule):
     def __init__(self):
@@ -32,7 +32,6 @@ class AIControlModule(BaseModule):
         self.host_input = None
         self.system_prompt_edit = None
         self.extra_prompts_layout = None
-        
         self.group_settings = None
         self.lbl_provider = None
         self.lbl_model = None
@@ -42,23 +41,21 @@ class AIControlModule(BaseModule):
         self.lbl_system_prompt = None
         self.save_btn = None
         self.group_extra = None
-        
         self.settings = get_settings()
         self._extra_prompts = {}
         self._fernet = None
-        
         self._current_provider = "Ollama"
         self._current_model = "llama3"
         self._current_api_key = ""
         self._current_host = "http://localhost:11434"
-        
         self._default_prompt = T("default_system_prompt")
         self._system_prompt = self._default_prompt
+        self._llama_cache = {}
 
     def on_load(self, api):
         self._init_encryption()
         self._load_settings()
-        
+        api.event.connect(self._on_bus_event)
         api.register_service(
             self.name, "ai.generate", self.generate_stream,
             "ai.generate(messages, callback, provider=None, model=None) -> dict"
@@ -75,6 +72,25 @@ class AIControlModule(BaseModule):
             self.name, "ai.remove_system_prompt", self.remove_extra_prompt,
             "ai.remove_system_prompt(module_id) -> bool"
         )
+
+    def on_shutdown(self):
+        self._llama_cache.clear()
+        self._extra_prompts.clear()
+
+    def on_unload(self, api):
+        self.on_shutdown()
+
+    def _on_bus_event(self, name, payload):
+        if name not in ("module.unloaded", "module.unload"):
+            return
+        module_id = (
+            payload.get("name")
+            or payload.get("module")
+            or payload.get("module_name")
+        )
+        if module_id and str(module_id) in self._extra_prompts:
+            del self._extra_prompts[str(module_id)]
+            self._refresh_extra_prompts_ui()
 
     def _init_encryption(self):
         try:
@@ -103,14 +119,12 @@ class AIControlModule(BaseModule):
             return ""
 
     def _load_settings(self):
-        cfg = self.settings.get("ai_control", default={})
+        cfg = self.settings.get("ai_control", default={}) or {}
         self._current_provider = cfg.get("provider", "Ollama")
         self._current_model = cfg.get("model", "llama3")
         self._current_host = cfg.get("host", "http://localhost:11434")
-        
         self._default_prompt = T("default_system_prompt")
         self._system_prompt = cfg.get("system_prompt", self._default_prompt)
-        
         encrypted_key = cfg.get("api_key", "")
         self._current_api_key = self._decrypt(encrypted_key)
 
@@ -128,17 +142,18 @@ class AIControlModule(BaseModule):
             "model": self._current_model,
             "api_key": self._current_api_key,
             "host": self._current_host,
-            "system_prompt": self._system_prompt
+            "system_prompt": self._system_prompt,
         }
 
     def add_extra_prompt(self, module_id, prompt):
-        self._extra_prompts[module_id] = prompt
+        self._extra_prompts[str(module_id)] = prompt
         self._refresh_extra_prompts_ui()
         return True
 
     def remove_extra_prompt(self, module_id):
-        if module_id in self._extra_prompts:
-            del self._extra_prompts[module_id]
+        key = str(module_id)
+        if key in self._extra_prompts:
+            del self._extra_prompts[key]
             self._refresh_extra_prompts_ui()
             return True
         return False
@@ -149,10 +164,32 @@ class AIControlModule(BaseModule):
             full += f"\n\n[{mod_id} Instructions]:\n{text.strip()}"
         return full
 
-    def _check_dependencies(self):
+    def _apply_system_prompt(self, messages):
+        sys_prompt = self._get_full_system_prompt()
+        if not sys_prompt:
+            return list(messages)
+        messages = list(messages)
+        if messages and messages[0].get("role") == "system":
+            existing = str(messages[0].get("content", "")).strip()
+            combined = (existing + "\n\n" + sys_prompt).strip() if existing else sys_prompt
+            return [{"role": "system", "content": combined}] + messages[1:]
+        return [{"role": "system", "content": sys_prompt}] + messages
+
+    def _missing_optional(self):
+        missing = []
         if importlib.util.find_spec("cryptography") is None:
-            return ["cryptography"]
-        return []
+            missing.append("cryptography")
+        return missing
+
+    def _missing_provider_packages(self):
+        missing = []
+        if importlib.util.find_spec("openai") is None:
+            missing.append("openai")
+        if importlib.util.find_spec("requests") is None:
+            missing.append("requests")
+        if importlib.util.find_spec("llama_cpp") is None:
+            missing.append("llama-cpp-python")
+        return missing
 
     def _get_available_providers(self):
         providers = []
@@ -170,34 +207,34 @@ class AIControlModule(BaseModule):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
 
-        missing = self._check_dependencies()
-        if missing:
-            box = QGroupBox(T("missing_deps"))
+        optional_missing = self._missing_optional()
+        if optional_missing:
+            box = QGroupBox(T("optional_deps"))
             bl = QVBoxLayout(box)
-            bl.addWidget(QLabel(T("missing_deps_text")))
-            for m in missing:
-                bl.addWidget(QLabel(f"• {m}"))
-            bl.addWidget(QLabel(T("install_cmd")))
-            cmd_label = QLabel(f"pip install {' '.join(missing)}")
+            bl.addWidget(QLabel(T("optional_deps_text")))
+            for m in optional_missing:
+                bl.addWidget(QLabel(f"\u2022 {m}"))
+            cmd_label = QLabel(f"pip install {' '.join(optional_missing)}")
             cmd_label.setStyleSheet("background: #333; padding: 8px; font-family: Consolas;")
             cmd_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
             bl.addWidget(cmd_label)
             layout.addWidget(box)
-            layout.addStretch()
-            return self.widget
 
         available = self._get_available_providers()
         if not available:
-            box = QGroupBox(T("missing_deps"))
+            box = QGroupBox(T("no_providers"))
             bl = QVBoxLayout(box)
-            bl.addWidget(QLabel(T("missing_deps_text")))
-            bl.addWidget(QLabel("• openai\n• requests\n• llama-cpp-python"))
-            bl.addWidget(QLabel(T("install_cmd")))
+            bl.addWidget(QLabel(T("no_providers_text")))
+            for m in self._missing_provider_packages():
+                bl.addWidget(QLabel(f"\u2022 {m}"))
             cmd_label = QLabel("pip install openai requests llama-cpp-python")
             cmd_label.setStyleSheet("background: #333; padding: 8px; font-family: Consolas;")
             cmd_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
             bl.addWidget(cmd_label)
             layout.addWidget(box)
+            self.save_btn = QPushButton(T("save"))
+            self.save_btn.setEnabled(False)
+            layout.addWidget(self.save_btn)
             layout.addStretch()
             return self.widget
 
@@ -207,7 +244,6 @@ class AIControlModule(BaseModule):
         self.provider_box = QComboBox()
         self.provider_box.addItems(available)
         self.provider_box.currentTextChanged.connect(self._on_provider_changed)
-        
         self.lbl_provider = QLabel()
         self.form_layout.addRow(self.lbl_provider, self.provider_box)
 
@@ -217,10 +253,8 @@ class AIControlModule(BaseModule):
 
         local_layout = QHBoxLayout()
         self.local_model_combo = QComboBox()
-        
-        self.open_folder_btn = QPushButton() 
+        self.open_folder_btn = QPushButton()
         self.open_folder_btn.clicked.connect(self._open_models_folder)
-        
         local_layout.addWidget(self.local_model_combo, 1)
         local_layout.addWidget(self.open_folder_btn)
         self.lbl_local_model = QLabel()
@@ -248,20 +282,19 @@ class AIControlModule(BaseModule):
         self.group_extra = QGroupBox()
         self.group_extra.setLayout(self.extra_prompts_layout)
         layout.addWidget(self.group_extra)
-        
+
         if self._current_provider in available:
             self.provider_box.setCurrentText(self._current_provider)
         else:
             self.provider_box.setCurrentText(available[0])
-            
+
         self._refresh_extra_prompts_ui()
 
         self.save_btn = QPushButton()
         self.save_btn.clicked.connect(self._save_config)
         layout.addWidget(self.save_btn)
-
         layout.addStretch()
-        
+
         self._refresh_local_models()
         self._on_provider_changed(self.provider_box.currentText(), silent=False)
         self.retranslate()
@@ -270,27 +303,26 @@ class AIControlModule(BaseModule):
     def retranslate(self):
         if not self.widget:
             return
-            
-        self.group_settings.setTitle(T("settings"))
-        self.lbl_provider.setText(T("provider"))
-        self.lbl_model.setText(T("model"))
-        self.lbl_local_model.setText(T("local_model"))
-        self.open_folder_btn.setText(T("open_models"))
-        self.lbl_api_key.setText(T("api_key"))
-        self.lbl_host.setText(T("host"))
-        self.lbl_system_prompt.setText(T("system_prompt"))
-        self.save_btn.setText(T("save"))
-        self.group_extra.setTitle(T("extra_prompts"))
-        
-        new_default = T("default_system_prompt")
-        current_text = self.system_prompt_edit.toPlainText().strip()
-        
-        if not current_text or current_text == self._default_prompt:
-            self.system_prompt_edit.setPlainText(new_default)
-            self._system_prompt = new_default
-            
-        self._default_prompt = new_default
-        self._refresh_extra_prompts_ui()
+        if self.group_settings:
+            self.group_settings.setTitle(T("settings"))
+            self.lbl_provider.setText(T("provider"))
+            self.lbl_model.setText(T("model"))
+            self.lbl_local_model.setText(T("local_model"))
+            self.open_folder_btn.setText(T("open_models"))
+            self.lbl_api_key.setText(T("api_key"))
+            self.lbl_host.setText(T("host"))
+            self.lbl_system_prompt.setText(T("system_prompt"))
+            self.save_btn.setText(T("save"))
+            self.group_extra.setTitle(T("extra_prompts"))
+            new_default = T("default_system_prompt")
+            current_text = self.system_prompt_edit.toPlainText().strip()
+            if not current_text or current_text == self._default_prompt:
+                self.system_prompt_edit.setPlainText(new_default)
+                self._system_prompt = new_default
+            self._default_prompt = new_default
+            self._refresh_extra_prompts_ui()
+        else:
+            self.save_btn.setText(T("save"))
 
     def _refresh_local_models(self):
         if not self.local_model_combo:
@@ -322,11 +354,9 @@ class AIControlModule(BaseModule):
             w = item.widget()
             if w:
                 w.deleteLater()
-
         if not self._extra_prompts:
             self.extra_prompts_layout.addWidget(QLabel(T("no_extra")))
             return
-
         for mod_id, text in self._extra_prompts.items():
             lbl = QLabel(f"<b>{mod_id}:</b> {text[:80]}...")
             lbl.setWordWrap(True)
@@ -337,20 +367,16 @@ class AIControlModule(BaseModule):
             return
         self._current_provider = provider
         is_local = provider == "Local (llama-cpp-python)"
-        
         self.lbl_model.setVisible(not is_local)
         self.model_input.setVisible(not is_local)
-        
         self.lbl_local_model.setVisible(is_local)
         self.local_model_combo.setVisible(is_local)
         self.open_folder_btn.setVisible(is_local)
-        
         is_openai = provider == "OpenAI"
         self.lbl_api_key.setVisible(is_openai)
         self.api_key_input.setVisible(is_openai)
         self.lbl_host.setVisible(not is_local)
         self.host_input.setVisible(not is_local)
-        
         if is_openai:
             if not self.host_input.text() or "localhost" in self.host_input.text():
                 self.host_input.setText("https://api.openai.com/v1")
@@ -368,33 +394,30 @@ class AIControlModule(BaseModule):
             self._current_model = self.local_model_combo.currentText()
         else:
             self._current_model = self.model_input.text().strip()
-            
         self._current_api_key = self.api_key_input.text().strip()
         self._current_host = self.host_input.text().strip()
         self._system_prompt = self.system_prompt_edit.toPlainText().strip()
-        
         self._save_settings()
-        get_bus().emit_event("ai.config_changed", provider=self._current_provider, model=self._current_model)
+        get_bus().emit_event(
+            "ai.config_changed",
+            provider=self._current_provider,
+            model=self._current_model,
+        )
         QMessageBox.information(self.widget, T("settings"), T("saved"))
 
     def generate_stream(self, messages, callback, provider=None, model=None, session_name=None):
         p = provider or self._current_provider
-        
         if p == "Local (llama-cpp-python)":
             m = model or (self.local_model_combo.currentText() if self.local_model_combo else "")
         else:
             m = model or self._current_model
-        
-        sys_prompt = self._get_full_system_prompt()
-        if sys_prompt and (not messages or messages[0].get("role") != "system"):
-            messages = [{"role": "system", "content": sys_prompt}] + messages
-
+        messages = self._apply_system_prompt(messages)
         try:
             if p == "OpenAI":
                 return self._generate_openai(messages, m, callback, session_name)
-            elif p == "Ollama":
+            if p == "Ollama":
                 return self._generate_ollama(messages, m, callback, session_name)
-            elif p == "Local (llama-cpp-python)":
+            if p == "Local (llama-cpp-python)":
                 return self._generate_local(messages, m, callback, session_name)
             return {"ok": False, "error": "Unknown provider"}
         except Exception as e:
@@ -406,33 +429,48 @@ class AIControlModule(BaseModule):
         client = OpenAI(api_key=self._current_api_key, base_url=base_url)
         full_response = ""
         stream = client.chat.completions.create(model=model, messages=messages, stream=True)
-        for chunk in stream:
-            if chunk.choices[0].delta.content:
-                token = chunk.choices[0].delta.content
+        try:
+            for chunk in stream:
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                token = getattr(delta, "content", None)
+                if not token:
+                    continue
                 full_response += token
                 callback(token)
                 get_bus().emit_event("ai.token_generated", token=token, session_name=session_name)
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
         get_bus().emit_event("ai.generation_done", text=full_response, session_name=session_name)
         return {"ok": True, "text": full_response}
 
     def _generate_ollama(self, messages, model, callback, session_name=None):
         import requests
-        host = self._current_host or "http://localhost:11434"
+        host = (self._current_host or "http://localhost:11434").rstrip("/")
         url = f"{host}/api/chat"
         payload = {"model": model, "messages": messages, "stream": True}
         full_response = ""
         with requests.post(url, json=payload, stream=True, timeout=60) as r:
             r.raise_for_status()
             for line in r.iter_lines():
-                if line:
+                if not line:
+                    continue
+                try:
                     data = json.loads(line)
-                    if "message" in data and "content" in data["message"]:
-                        token = data["message"]["content"]
-                        full_response += token
-                        callback(token)
-                        get_bus().emit_event("ai.token_generated", token=token, session_name=session_name)
-                    if data.get("done"):
-                        break
+                except json.JSONDecodeError:
+                    continue
+                message = data.get("message") or {}
+                token = message.get("content")
+                if token:
+                    full_response += token
+                    callback(token)
+                    get_bus().emit_event("ai.token_generated", token=token, session_name=session_name)
+                if data.get("done"):
+                    break
         get_bus().emit_event("ai.generation_done", text=full_response, session_name=session_name)
         return {"ok": True, "text": full_response}
 
@@ -440,23 +478,32 @@ class AIControlModule(BaseModule):
         from llama_cpp import Llama
         if not model:
             return {"ok": False, "error": "No local model selected"}
-        
         model_path = str(MODELS_DIR / model)
         if not os.path.exists(model_path):
             return {"ok": False, "error": f"Model file not found: {model_path}"}
-            
-        llm = Llama(model_path=model_path, n_ctx=4096, verbose=False)
+        llm = self._llama_cache.get(model_path)
+        if llm is None:
+            self._llama_cache.clear()
+            llm = Llama(model_path=model_path, n_ctx=4096, verbose=False)
+            self._llama_cache[model_path] = llm
         prompt = ""
         for msg in messages:
             role = msg.get("role", "user")
             content = msg.get("content", "")
-            prompt += f"{role.capitalize()}: {content}\n"
+            if isinstance(content, list):
+                parts = []
+                for c in content:
+                    if isinstance(c, dict) and c.get("type") == "text":
+                        parts.append(str(c.get("text", "")))
+                content = " ".join(parts)
+            prompt += f"{str(role).capitalize()}: {content}\n"
         prompt += "Assistant: "
-        
         full_response = ""
-        stream = llm(prompt, max_tokens=1024, stream=True)
+        stream = llm(prompt, max_tokens=2048, stream=True)
         for chunk in stream:
             token = chunk["choices"][0]["text"]
+            if not token:
+                continue
             full_response += token
             callback(token)
             get_bus().emit_event("ai.token_generated", token=token, session_name=session_name)

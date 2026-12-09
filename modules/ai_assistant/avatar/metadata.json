@@ -1,0 +1,11 @@
+{
+  "name": "Avatar (Live2D)",
+  "version": "1.0.0",
+  "author": "FreshGame",
+  "description": "Transparent Live2D avatar window, browser view, synchronized subtitles and TTS lip sync.",
+  "icon_name": "module",
+  "dependencies": {
+    "ai_control": ">=1.1.0",
+    "tts": ">=1.2.0"
+  }
+}

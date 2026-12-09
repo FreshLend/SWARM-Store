@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SWARM Avatar</title>
+<link id="sub-style" rel="stylesheet" href="/subs/default/style.css">
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #stage {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    touch-action: none;
+  }
+  #subtitles {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 6%;
+    z-index: 20;
+    text-align: center;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity .18s ease;
+    padding: 0 12px;
+  }
+  #subtitles.visible {
+    opacity: 1;
+  }
+  #subtitle-text {
+    display: inline-block;
+    max-width: 92vw;
+    overflow-wrap: anywhere;
+  }
+  #status {
+    position: fixed;
+    left: 12px;
+    bottom: 12px;
+    z-index: 30;
+    color: #cfd8e6;
+    background: rgba(5, 8, 14, .72);
+    border: 1px solid rgba(120, 170, 240, .22);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font: 12px/1.4 Consolas, monospace;
+    pointer-events: none;
+    transition: opacity .35s ease;
+  }
+  #status.hidden {
+    opacity: 0;
+  }
+  #frame {
+    position: fixed;
+    inset: 0;
+    z-index: 15;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity .18s ease;
+  }
+  #frame::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 14px;
+    box-shadow:
+      inset 0 0 0 2px rgba(86, 196, 255, .72),
+      inset 0 0 26px rgba(86, 196, 255, .32),
+      0 0 18px rgba(86, 196, 255, .22);
+  }
+  body.window-mode:hover #frame {
+    opacity: 1;
+  }
+  
+  /* Новая кнопка закрытия */
+  #close-btn {
+    position: fixed;
+    right: 10px;
+    bottom: 10px;
+    z-index: 60;
+    width: 32px;
+    height: 32px;
+    border-radius: 10px;
+    border: 1px solid rgba(140, 200, 255, .35);
+    background: rgba(8, 14, 24, .86);
+    color: #fff;
+    font: 500 22px/1 system-ui, sans-serif;
+    cursor: pointer;
+    backdrop-filter: blur(8px);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, .5);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .18s ease, background .18s ease, border-color .18s ease;
+    padding-bottom: 3px;
+  }
+  body.window-mode:hover #close-btn {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  #close-btn:hover {
+    background: rgba(239, 68, 68, .9);
+    border-color: rgba(255, 100, 100, .9);
+    box-shadow: 0 0 16px rgba(239, 68, 68, .4);
+  }
+</style>
+<script src="/static/lib/pixi.min.js"></script>
+<script src="/static/lib/live2dcubismcore.min.js"></script>
+<script src="/static/lib/cubism4.min.js"></script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="frame"></div>
+<div id="subtitles"><span id="subtitle-text"></span></div>
+<div id="status">Loading...</div>
+<button id="close-btn" title="Close">&times;</button>
+<script src="/static/avatar.js?v=6"></script>
+</body>
+</html>
