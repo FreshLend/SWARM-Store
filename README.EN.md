@@ -31,7 +31,3 @@ Inside the `<theme_name>` folder, you must have:
 If you are developing your own modules and want to test them or share them with a specific group, you do not need to create a pull request here. 
 
 You can create your own GitHub repository following the path rules described above. Then, in the SWARM Store module, simply click **Add Repo**, enter your repository name in the `owner/repo` format, and it will appear in your store.
-
-## Ecosystem
-* [SWARM](https://github.com/FreshLend/SWARM) - The core platform.
-* [O.N.Y.X.](https://github.com/FreshLend/O.N.Y.X.) - Network analysis toolkit built on SWARM.
