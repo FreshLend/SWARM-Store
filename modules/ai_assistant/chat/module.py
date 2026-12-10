@@ -219,6 +219,9 @@ class ChatModule(BaseModule):
         self.tool_status_bubble = None
         self.generation_ids = {}
         
+        self.load_limit = 30
+        self.current_session_loaded_count = 30
+        
         self.signals = ChatSignals()
         self.signals.token_received.connect(self._append_token)
         self.signals.finished.connect(self._on_ai_finished)
@@ -481,6 +484,10 @@ class ChatModule(BaseModule):
         get_settings().set("chat", "hide_tool_calls", value=checked)
         self._render_current_session()
 
+    def _load_older_messages(self):
+        self.current_session_loaded_count += self.load_limit
+        self._render_current_session()
+
     def _load_sessions(self):
         SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
         default_name = T("default_session")
@@ -533,6 +540,7 @@ class ChatModule(BaseModule):
         self._save_sessions()
         self.current_session = name
         self._refresh_sessions_list()
+        self.current_session_loaded_count = self.load_limit
         self._render_current_session()
         get_bus().emit_event("chat.sessions_changed")
 
@@ -558,11 +566,13 @@ class ChatModule(BaseModule):
             self.current_session = list(self.sessions.keys())[0]
             self._save_sessions()
             self._refresh_sessions_list()
+            self.current_session_loaded_count = self.load_limit
             self._render_current_session()
             get_bus().emit_event("chat.sessions_changed")
 
     def _on_session_clicked(self, item):
         self.current_session = item.text()
+        self.current_session_loaded_count = self.load_limit
         self._render_current_session()
 
     def _clear_layout(self, layout):
@@ -620,8 +630,22 @@ class ChatModule(BaseModule):
         self.current_ai_bubble = None
         self.tool_status_bubble = None
         self.current_ai_text = ""
+        
         history = self.sessions.get(self.current_session, [])
-        for msg in history:
+        total_msgs = len(history)
+        
+        start_idx = max(0, total_msgs - self.current_session_loaded_count)
+        
+        if start_idx > 0:
+            btn_load = QPushButton(T("load_older"))
+            btn_load.setStyleSheet(
+                f"background-color: {color('bg2')}; color: {color('fg')}; "
+                f"border: 1px solid {color('border')}; padding: 6px; border-radius: 6px;"
+            )
+            btn_load.clicked.connect(self._load_older_messages)
+            self.chat_layout.addWidget(btn_load)
+            
+        for msg in history[start_idx:]:
             role = msg.get("role")
             content = msg.get("content", "")
             is_tool = bool(msg.get("is_tool", False))
@@ -636,6 +660,7 @@ class ChatModule(BaseModule):
             if not is_user:
                 bubble.setContent(content, is_markdown=True, hide_tags=self.hide_tool_calls)
             self.chat_layout.addWidget(bubble)
+            
         self._update_ui_state()
         self._scroll_to_bottom()
 

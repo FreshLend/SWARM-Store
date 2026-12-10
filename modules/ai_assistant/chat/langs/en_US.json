@@ -13,5 +13,6 @@
   "session_exists": "A session with this name already exists.",
   "confirm_delete": "Delete the current session and all its messages?",
   "no_ai": "AI service is not available",
-  "executing_tools": "Executing tools"
+  "executing_tools": "Executing tools",
+  "load_older": "Load older messages"
 }
