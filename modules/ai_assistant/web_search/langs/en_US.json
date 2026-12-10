@@ -18,5 +18,6 @@
   "auto_extract": "Auto-extract top results",
   "auto_extract_count": "Auto-extract count",
   "save": "Save",
-  "saved": "Settings saved."
+  "saved": "Settings saved.",
+  "searxng_url": "SearXNG URL"
 }

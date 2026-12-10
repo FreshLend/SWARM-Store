@@ -1,6 +1,6 @@
 {
   "name": "Web Search",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "FreshGame",
   "description": "Allows AI to search the web and fetch page content.",
   "icon_name": "globe",
