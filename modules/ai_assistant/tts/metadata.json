@@ -1,6 +1,6 @@
 {
   "name": "TTS (Text to Speech)",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "author": "FreshGame",
   "description": "Listens to AI generated text and speaks it out loud using OpenAI-compatible APIs or local Chatterbox models.",
   "icon_name": "play",

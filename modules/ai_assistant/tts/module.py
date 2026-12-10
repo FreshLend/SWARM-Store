@@ -7,6 +7,7 @@ import queue
 import time
 import wave
 import multiprocessing
+import threading
 from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QLineEdit,
@@ -80,21 +81,6 @@ def _tts_process_main(config, text_queue, log_queue, control_queue, event_queue)
                 break
             except Exception:
                 break
-
-    def check_control():
-        try:
-            command = control_queue.get_nowait()
-        except queue.Empty:
-            return None
-        except Exception:
-            return None
-        if command == "stop":
-            drain(text_queue)
-            return "stop"
-        if command == "shutdown":
-            drain(text_queue)
-            return "shutdown"
-        return None
 
     def envelope_from_wav(path):
         with wave.open(path, "rb") as wf:
@@ -226,174 +212,219 @@ def _tts_process_main(config, text_queue, log_queue, control_queue, event_queue)
 
     emit({"type": "ready"})
 
-    while True:
-        try:
-            item = text_queue.get(timeout=0.4)
-        except queue.Empty:
-            command = check_control()
-            if command == "shutdown":
+    audio_queue = queue.Queue()
+    stop_event = threading.Event()
+    shutdown_event = threading.Event()
+
+    def gen_worker():
+        while not shutdown_event.is_set():
+            try:
+                item = text_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            except Exception:
                 break
+
+            if stop_event.is_set():
+                continue
+
+            line_id = item.get("id")
+            text = item.get("text", "")
+            if not text:
+                continue
+
+            tmp_path = None
+            try:
+                suffix = ".mp3" if engine == "openai" else ".wav"
+                tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+                tmp_path = tmp.name
+                tmp.close()
+
+                if engine == "openai":
+                    import requests
+                    headers = {
+                        "Authorization": f"Bearer {config.get('api_key')}",
+                        "Content-Type": "application/json"
+                    }
+                    payload = {
+                        "model": config.get("model"),
+                        "input": text,
+                        "voice": config.get("voice"),
+                        "response_format": "mp3"
+                    }
+                    url = f"{config.get('base_url', 'https://api.openai.com/v1').rstrip('/')}/audio/speech"
+                    resp = requests.post(url, headers=headers, json=payload, timeout=30)
+                    resp.raise_for_status()
+                    with open(tmp_path, "wb") as f:
+                        f.write(resp.content)
+                elif engine == "supertonic":
+                    try:
+                        import numpy as np
+                        lang_id = "ru" if any('\u0400' <= c <= '\u04FF' for c in text) else "en"
+                        wav, _ = model_instance.synthesize(
+                            text=text,
+                            voice_style=supertonic_style,
+                            lang=lang_id
+                        )
+                        if hasattr(model_instance, "save_audio"):
+                            model_instance.save_audio(wav, tmp_path)
+                        else:
+                            sr = getattr(model_instance, "sample_rate", 24000)
+                            wav_arr = np.asarray(wav, dtype=np.float32).flatten()
+                            wav_int16 = np.int16(np.clip(wav_arr, -1.0, 1.0) * 32767)
+                            with wave.open(tmp_path, "wb") as wf:
+                                wf.setnchannels(1)
+                                wf.setsampwidth(2)
+                                wf.setframerate(sr)
+                                wf.writeframes(wav_int16.tobytes())
+                    except Exception as e:
+                        log(f"Supertonic generation error: {e}")
+                        raise e
+                else:
+                    import torchaudio as ta
+                    lang_id = "en"
+                    if any('\u0400' <= c <= '\u04FF' for c in text):
+                        lang_id = "ru"
+                    kwargs = {
+                        "language_id": lang_id,
+                        "repetition_penalty": 1.2,
+                        "temperature": 0.7
+                    }
+                    tmp_wav_path = None
+                    ref_audio = config.get("ref_audio")
+                    if ref_audio and os.path.exists(ref_audio):
+                        if not ref_audio.lower().endswith(".wav"):
+                            try:
+                                wav_data, sr = ta.load(ref_audio)
+                                tmp_wav = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+                                tmp_wav_path = tmp_wav.name
+                                tmp_wav.close()
+                                ta.save(tmp_wav_path, wav_data, sr)
+                                kwargs["audio_prompt_path"] = tmp_wav_path
+                            except Exception:
+                                pass
+                        else:
+                            kwargs["audio_prompt_path"] = ref_audio
+                    try:
+                        wav = model_instance.generate(text, **kwargs)
+                        ta.save(tmp_path, wav, model_instance.sr)
+                    finally:
+                        if tmp_wav_path and os.path.exists(tmp_wav_path):
+                            try:
+                                os.remove(tmp_wav_path)
+                            except Exception:
+                                pass
+
+                if stop_event.is_set():
+                    if tmp_path and os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                    continue
+
+                audio_queue.put({"id": line_id, "path": tmp_path, "text": text})
+            except Exception as e:
+                log(f"TTS generation error: {e}")
+                emit({"type": "failed", "id": line_id, "error": str(e)})
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
+
+    def play_worker():
+        while not shutdown_event.is_set():
+            try:
+                item = audio_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            except Exception:
+                break
+
+            if stop_event.is_set():
+                try:
+                    os.remove(item["path"])
+                except Exception:
+                    pass
+                continue
+
+            line_id = item["id"]
+            text = item["text"]
+            path = item["path"]
+
+            try:
+                sound = pygame.mixer.Sound(path)
+                duration = float(sound.get_length() or 0.0)
+                envelope = []
+                try:
+                    wav_duration, envelope = envelope_from_wav(path)
+                    if wav_duration > 0:
+                        duration = wav_duration
+                except Exception:
+                    envelope = []
+                if duration <= 0:
+                    duration = max(0.6, len(text) / 14.0)
+                if not envelope:
+                    envelope = synthetic_envelope(text, duration)
+
+                start_at = time.time()
+                channel = sound.play()
+                emit({
+                    "type": "started",
+                    "id": line_id,
+                    "duration": duration,
+                    "envelope": envelope,
+                    "start_at": start_at,
+                })
+
+                while channel.get_busy():
+                    if stop_event.is_set():
+                        channel.stop()
+                        break
+                    pygame.time.wait(40)
+
+                if not stop_event.is_set():
+                    emit({"type": "finished", "id": line_id})
+            except Exception as e:
+                log(f"TTS playback error: {e}")
+                emit({"type": "failed", "id": line_id, "error": str(e)})
+            finally:
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+
+    t_gen = threading.Thread(target=gen_worker, daemon=True)
+    t_play = threading.Thread(target=play_worker, daemon=True)
+    t_gen.start()
+    t_play.start()
+
+    while not shutdown_event.is_set():
+        try:
+            command = control_queue.get(timeout=0.2)
             if command == "stop":
+                stop_event.set()
+                drain(text_queue)
+                while not audio_queue.empty():
+                    try:
+                        p = audio_queue.get_nowait()["path"]
+                        os.remove(p)
+                    except queue.Empty:
+                        break
+                    except Exception:
+                        pass
                 emit({"type": "stopped"})
-            continue
+                time.sleep(0.1)
+                stop_event.clear()
+            elif command == "shutdown":
+                stop_event.set()
+                shutdown_event.set()
+                break
+        except queue.Empty:
+            pass
         except Exception:
             break
 
-        if item is None:
-            break
-        command = check_control()
-        if command == "shutdown":
-            break
-        if command == "stop":
-            emit({"type": "stopped"})
-            continue
-
-        if not isinstance(item, dict):
-            item = {"id": None, "text": str(item)}
-        line_id = item.get("id")
-        text = item.get("text", "")
-        if not text:
-            continue
-        tmp_path = None
-
-        try:
-            suffix = ".mp3" if engine == "openai" else ".wav"
-            tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
-            tmp_path = tmp.name
-            tmp.close()
-
-            if engine == "openai":
-                import requests
-                headers = {
-                    "Authorization": f"Bearer {config.get('api_key')}",
-                    "Content-Type": "application/json"
-                }
-                payload = {
-                    "model": config.get("model"),
-                    "input": text,
-                    "voice": config.get("voice"),
-                    "response_format": "mp3"
-                }
-                url = f"{config.get('base_url', 'https://api.openai.com/v1').rstrip('/')}/audio/speech"
-                resp = requests.post(url, headers=headers, json=payload, timeout=30)
-                resp.raise_for_status()
-                with open(tmp_path, "wb") as f:
-                    f.write(resp.content)
-            elif engine == "supertonic":
-                try:
-                    import numpy as np
-                    lang_id = "ru" if any('\u0400' <= c <= '\u04FF' for c in text) else "en"
-                    wav, _ = model_instance.synthesize(
-                        text=text,
-                        voice_style=supertonic_style,
-                        lang=lang_id
-                    )
-                    if hasattr(model_instance, "save_audio"):
-                        model_instance.save_audio(wav, tmp_path)
-                    else:
-                        sr = getattr(model_instance, "sample_rate", 24000)
-                        wav_arr = np.asarray(wav, dtype=np.float32).flatten()
-                        wav_int16 = np.int16(np.clip(wav_arr, -1.0, 1.0) * 32767)
-                        with wave.open(tmp_path, "wb") as wf:
-                            wf.setnchannels(1)
-                            wf.setsampwidth(2)
-                            wf.setframerate(sr)
-                            wf.writeframes(wav_int16.tobytes())
-                except Exception as e:
-                    log(f"Supertonic generation error: {e}")
-                    raise e
-            else:
-                import torchaudio as ta
-                lang_id = "en"
-                if any('\u0400' <= c <= '\u04FF' for c in text):
-                    lang_id = "ru"
-                kwargs = {
-                    "language_id": lang_id,
-                    "repetition_penalty": 1.2,
-                    "temperature": 0.7
-                }
-                tmp_wav_path = None
-                ref_audio = config.get("ref_audio")
-                if ref_audio and os.path.exists(ref_audio):
-                    if not ref_audio.lower().endswith(".wav"):
-                        try:
-                            wav_data, sr = ta.load(ref_audio)
-                            tmp_wav = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
-                            tmp_wav_path = tmp_wav.name
-                            tmp_wav.close()
-                            ta.save(tmp_wav_path, wav_data, sr)
-                            kwargs["audio_prompt_path"] = tmp_wav_path
-                        except Exception:
-                            pass
-                    else:
-                        kwargs["audio_prompt_path"] = ref_audio
-                try:
-                    wav = model_instance.generate(text, **kwargs)
-                    ta.save(tmp_path, wav, model_instance.sr)
-                finally:
-                    if tmp_wav_path and os.path.exists(tmp_wav_path):
-                        try:
-                            os.remove(tmp_wav_path)
-                        except Exception:
-                            pass
-
-            command = check_control()
-            if command == "shutdown":
-                emit({"type": "stopped"})
-                break
-            if command == "stop":
-                emit({"type": "stopped"})
-                continue
-
-            sound = pygame.mixer.Sound(tmp_path)
-            duration = float(sound.get_length() or 0.0)
-            envelope = []
-            try:
-                wav_duration, envelope = envelope_from_wav(tmp_path)
-                if wav_duration > 0:
-                    duration = wav_duration
-            except Exception:
-                envelope = []
-            if duration <= 0:
-                duration = max(0.6, len(text) / 14.0)
-            if not envelope:
-                envelope = synthetic_envelope(text, duration)
-
-            start_at = time.time()
-            channel = sound.play()
-            emit({
-                "type": "started",
-                "id": line_id,
-                "duration": duration,
-                "envelope": envelope,
-                "start_at": start_at,
-            })
-            stopped = False
-            shutdown = False
-            while channel.get_busy():
-                command = check_control()
-                if command in ("stop", "shutdown"):
-                    channel.stop()
-                    stopped = True
-                    if command == "shutdown":
-                        shutdown = True
-                    break
-                pygame.time.wait(40)
-            if stopped:
-                emit({"type": "stopped"})
-                if shutdown:
-                    break
-            else:
-                emit({"type": "finished", "id": line_id})
-        except Exception as e:
-            log(f"TTS error: {e}")
-            emit({"type": "failed", "id": line_id, "error": str(e)})
-        finally:
-            if tmp_path:
-                try:
-                    os.remove(tmp_path)
-                except Exception:
-                    pass
+    t_gen.join(timeout=2.0)
+    t_play.join(timeout=2.0)
 
     try:
         pygame.mixer.quit()
@@ -511,6 +542,7 @@ class TTSModule(BaseModule):
         start = 0
         index = 0
         in_tag = False
+        
         while index < len(buffer):
             if not in_tag and buffer.startswith("<|", index):
                 in_tag = True
@@ -523,11 +555,25 @@ class TTSModule(BaseModule):
                     continue
                 index += 1
                 continue
+                
             char = buffer[index]
-            index += 1
+            is_end = False
+            
             if char in self._punct:
+                if char == '.':
+                    if index == len(buffer) - 1:
+                        break
+                    next_char = buffer[index + 1]
+                    if next_char.isspace() or next_char in ('"', '»', ')', ']', '}', '*'):
+                        is_end = True
+                else:
+                    is_end = True
+                    
+            index += 1
+            if is_end:
                 pieces.append(buffer[start:index])
                 start = index
+                
         self._buffer = buffer[start:]
         for piece in pieces:
             self._process_line(piece)
